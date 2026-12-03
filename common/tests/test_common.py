@@ -544,68 +544,48 @@ class MouseGestureTests(unittest.TestCase):
         widget._move_widget.assert_not_called()
         widget._show_menu.assert_not_called()
 
-    def test_middle_click_passes_through_when_disabled(self):
+    def test_hover_change_invokes_hook_on_enter_and_leave(self):
+        widget = self.widget
+        widget._closing = False
+        widget._hovered = False
+        widget._menu_open = False
+        widget.transparency = mock.Mock()
+        widget.transparency.get.return_value = 30
+        widget.hover_transparency_enabled = mock.Mock()
+        widget.hover_transparency_enabled.get.return_value = True
+        widget.always_on_top = mock.Mock()
+        widget.always_on_top.get.return_value = False
+        widget._apply_transparency = mock.Mock()
+        widget._on_hover_changed = mock.Mock()
+        widget.root.winfo_rootx.return_value = 100
+        widget.root.winfo_rooty.return_value = 100
+        widget.root.winfo_width.return_value = 270
+        widget.root.winfo_height.return_value = 38
+
+        widget.root.winfo_pointerxy.return_value = (120, 120)
+        widget._update_hover()
+        self.assertTrue(widget._hovered)
+        widget._on_hover_changed.assert_called_once_with(True)
+
+        widget._on_hover_changed.reset_mock()
+        widget.root.winfo_pointerxy.return_value = (500, 500)
+        widget._update_hover()
+        self.assertFalse(widget._hovered)
+        widget._on_hover_changed.assert_called_once_with(False)
+
+    def test_middle_button_events_pass_through_when_menu_closed(self):
         widget = self.widget
         widget._input_api = mock.Mock()
         widget._input_api.CallNextHookEx.return_value = 42
         widget._input_api.IsWindowVisible.return_value = 1
         widget._input_hwnd = 1
         widget._right_captured = False
-        widget._middle_captured = False
         widget._menu_open = False
-        widget._on_middle_click = mock.Mock()
-
-        def rectangle(_hwnd, pointer):
-            pointer._obj.left, pointer._obj.top = 100, 100
-            pointer._obj.right, pointer._obj.bottom = 370, 138
-            return 1
-
-        widget._input_api.GetWindowRect.side_effect = rectangle
         data = _MouseHookData()
         data.pt.x, data.pt.y = 120, 120
         self.assertEqual(widget._mouse_hook(0, 0x207, ctypes.addressof(data)), 42)
         self.assertEqual(widget._mouse_hook(0, 0x208, ctypes.addressof(data)), 42)
-        widget._drain_mouse_events()
-        widget._on_middle_click.assert_not_called()
-
-    def test_middle_click_triggers_handler_only_when_enabled_and_released_inside(self):
-        widget = self.widget
-        widget.MIDDLE_CLICK_ENABLED = True
-        widget._input_api = mock.Mock()
-        widget._input_api.CallNextHookEx.return_value = 42
-        widget._input_api.IsWindowVisible.return_value = 1
-        widget._input_hwnd = 1
-        widget._right_captured = False
-        widget._middle_captured = False
-        widget._menu_open = False
-        widget._on_middle_click = mock.Mock()
-
-        def rectangle(_hwnd, pointer):
-            pointer._obj.left, pointer._obj.top = 100, 100
-            pointer._obj.right, pointer._obj.bottom = 370, 138
-            return 1
-
-        widget._input_api.GetWindowRect.side_effect = rectangle
-
-        def send(message, x=120, y=120):
-            data = _MouseHookData()
-            data.pt.x, data.pt.y = x, y
-            return widget._mouse_hook(0, message, ctypes.addressof(data))
-
-        self.assertEqual(send(0x207, 120, 120), 1)
-        self.assertTrue(widget._middle_captured)
-        self.assertEqual(send(0x208, 125, 125), 1)
-        self.assertFalse(widget._middle_captured)
-        widget._drain_mouse_events()
-        widget._on_middle_click.assert_called_once_with()
-
-        widget._on_middle_click.reset_mock()
-        self.assertEqual(send(0x207, 120, 120), 1)
-        self.assertTrue(widget._middle_captured)
-        self.assertEqual(send(0x208, 500, 500), 1)
-        self.assertFalse(widget._middle_captured)
-        widget._drain_mouse_events()
-        widget._on_middle_click.assert_not_called()
+        self.assertTrue(widget._mouse_events.empty())
 
     def test_destroy_unhooks_only_for_root(self):
         self.widget._hook_thread = mock.Mock()

@@ -76,7 +76,6 @@ class _ProviderRuntime:
 class UsageWidget(BaseUsageWidget):
     APP_TITLE = "AI Usage"
     RUN_VALUE = RUN_VALUE
-    MIDDLE_CLICK_ENABLED = True
 
     def __init__(self) -> None:
         self._init_base(script_path=Path(__file__).resolve().with_name("widget.py"))
@@ -87,6 +86,7 @@ class UsageWidget(BaseUsageWidget):
             value=ROTATE_INTERVALS.index(self.rotate_interval_seconds),
         )
         self._rotate_after_id: str | None = None
+        self._suppress_leave_switch = False
         self.providers: dict[str, _ProviderRuntime] = {
             key: _ProviderRuntime(key=key) for key in PROVIDER_ORDER
         }
@@ -742,10 +742,28 @@ class UsageWidget(BaseUsageWidget):
         super()._menu_closed()
         self._restart_rotate_timer()
 
-    def _on_middle_click(self) -> None:
-        if getattr(self, "_closing", False) or getattr(self, "_menu_open", False):
+    def _needs_hover_polling(self) -> bool:
+        return True
+
+    def _can_hover_leave_switch(self) -> bool:
+        return (
+            not getattr(self, "_closing", False)
+            and not getattr(self, "_menu_open", False)
+            and not getattr(self, "resetting", False)
+            and not getattr(self, "_right_captured", False)
+            and getattr(self, "drag_origin", None) is None
+        )
+
+    def _on_hover_changed(self, hovered: bool) -> None:
+        if hovered:
+            self._suppress_leave_switch = False
+            self._cancel_timer("_rotate_after_id")
             return
-        self.switch_provider(manual=True)
+        if getattr(self, "_suppress_leave_switch", False):
+            self._suppress_leave_switch = False
+        elif self._can_hover_leave_switch():
+            self.switch_provider(manual=False)
+        self._restart_rotate_timer()
 
     def switch_provider(self, target: str | None = None, *, manual: bool = False) -> None:
         next_key = target if target in PROVIDER_ORDER else self._other_provider(self.active_provider)
@@ -756,6 +774,8 @@ class UsageWidget(BaseUsageWidget):
             self.active_provider = next_key
             self._render_active_provider()
         if manual:
+            if getattr(self, "_hovered", False):
+                self._suppress_leave_switch = True
             self._schedule_settings_save()
             self._restart_rotate_timer()
 
@@ -765,6 +785,7 @@ class UsageWidget(BaseUsageWidget):
             and self.rotate_interval_seconds > 0
             and not getattr(self, "_menu_open", False)
             and not getattr(self, "resetting", False)
+            and not getattr(self, "_hovered", False)
         )
 
     def _restart_rotate_timer(self) -> None:
@@ -777,6 +798,8 @@ class UsageWidget(BaseUsageWidget):
 
     def _auto_rotate_tick(self) -> None:
         self._rotate_after_id = None
+        if self._sync_hover_state() or self._rotate_after_id is not None:
+            return
         if not self._can_auto_rotate():
             return
         self.switch_provider(manual=False)
@@ -938,6 +961,7 @@ class UsageWidget(BaseUsageWidget):
             if self.resetting:
                 self._reset_drain_after_id = self.root.after(100, self._drain_reset_results)
             return
+        self._sync_hover_state()
         self.resetting = False
         self.reset_status.place_forget()
         self._update_refresh_menu_state("codex")

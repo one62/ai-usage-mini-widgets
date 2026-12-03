@@ -157,21 +157,39 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget = UsageWidget.__new__(UsageWidget)
         widget.root = mock.Mock()
         widget.root.after.return_value = "timer-1"
+        widget.root.winfo_x.return_value = 100
+        widget.root.winfo_y.return_value = 100
+        widget.root.winfo_rootx.return_value = 100
+        widget.root.winfo_rooty.return_value = 100
+        widget.root.winfo_width.return_value = 278
+        widget.root.winfo_height.return_value = 38
+        widget.root.winfo_pointerxy.return_value = (500, 500)
         widget.settings = CombinedWidgetSettings(active_provider=active)
         widget._last_saved_state = widget._settings_tuple(widget.settings)
         widget._settings_after_id = None
         widget._settings_ready = True
         widget._closing = False
+        widget._hovered = False
         widget._menu_open = False
+        widget._menu_hwnd = None
+        widget.drag_origin = None
+        widget._drag_threshold = (4, 4)
+        widget._mouse_events = queue.SimpleQueue()
+        widget._suppress_leave_switch = False
         widget.resetting = False
         widget.reset_state_unreadable = False
         widget.pending_reset = None
+        widget.reset_results = queue.Queue()
+        widget._reset_drain_after_id = None
         widget.transparency = mock.Mock()
         widget.transparency.get.return_value = 30
         widget.movement_locked = mock.Mock()
         widget.movement_locked.get.return_value = False
         widget.hover_transparency_enabled = mock.Mock()
         widget.hover_transparency_enabled.get.return_value = True
+        widget.always_on_top = mock.Mock()
+        widget.always_on_top.get.return_value = True
+        widget._apply_transparency = mock.Mock()
         widget.active_provider = active
         widget.rotate_interval_seconds = 10
         widget.rotate_step = mock.Mock()
@@ -280,8 +298,8 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         self.assertFalse(widget._can_auto_rotate())
         widget.resetting = False
 
-        # Middle click triggers manual switch and resets rotate timer + saves settings.
-        widget._on_middle_click()
+        # Manual switch resets rotate timer and schedules settings save.
+        widget.switch_provider(manual=True)
         self.assertEqual(widget.active_provider, "codex")
         self.assertIsNotNone(widget._settings_after_id)
 
@@ -297,10 +315,209 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
                 self.assertTrue(widget._can_auto_rotate())
                 widget.root.after.assert_any_call(seconds * 1000, widget._auto_rotate_tick)
 
-    def test_middle_click_ignored_while_menu_open(self):
+    def test_hover_pauses_auto_rotate_and_leave_immediately_switches(self):
         widget = self._make_mock_widget("codex")
+        widget.root.after.return_value = "rot-1"
+        self.assertTrue(widget._needs_hover_polling())
+
+        widget._start_extra_timers()
+        self.assertEqual(widget._rotate_after_id, "rot-1")
+
+        # Hovering pauses auto-rotate and cancels active timer.
+        widget._hovered = True
+        widget._on_hover_changed(True)
+        widget.root.after_cancel.assert_called_with("rot-1")
+        self.assertIsNone(widget._rotate_after_id)
+        self.assertFalse(widget._can_auto_rotate())
+
+        # Leaving switches immediately and restarts auto-rotate timer.
+        widget.root.after.reset_mock()
+        widget.root.after.return_value = "rot-2"
+        widget._hovered = False
+        widget._on_hover_changed(False)
+        self.assertEqual(widget.active_provider, "gemini")
+        widget.root.after.assert_called_with(10_000, widget._auto_rotate_tick)
+
+        # Leaving also switches immediately when auto-rotate is off (0s), without starting a timer.
+        widget.rotate_interval_seconds = 0
+        widget._rotate_after_id = None
+        widget.root.after.reset_mock()
+        widget._hovered = True
+        widget._on_hover_changed(True)
+        widget._hovered = False
+        widget._on_hover_changed(False)
+        self.assertEqual(widget.active_provider, "codex")
+        widget.root.after.assert_not_called()
+
+    def test_hover_leave_does_not_switch_on_exempt_states(self):
+        # Menu open
+        widget = self._make_mock_widget("codex")
+        widget._hovered = True
+        widget._on_hover_changed(True)
         widget._menu_open = True
-        widget._on_middle_click()
+        widget._hovered = False
+        widget._on_hover_changed(False)
+        self.assertEqual(widget.active_provider, "codex")
+
+        # Dragging
+        widget = self._make_mock_widget("codex")
+        widget.drag_origin = (10, 10)
+        widget._hovered = False
+        widget._on_hover_changed(False)
+        self.assertEqual(widget.active_provider, "codex")
+
+        # Resetting
+        widget = self._make_mock_widget("codex")
+        widget.resetting = True
+        widget._hovered = False
+        widget._on_hover_changed(False)
+        self.assertEqual(widget.active_provider, "codex")
+
+        # Manual switch while hovered suppresses immediate flip-back on leave
+        widget = self._make_mock_widget("codex")
+        widget._hovered = True
+        widget._on_hover_changed(True)
+        widget.switch_provider("gemini", manual=True)
+        self.assertEqual(widget.active_provider, "gemini")
+        widget._hovered = False
+        widget._on_hover_changed(False)
+        self.assertEqual(widget.active_provider, "gemini")
+
+    def test_hover_sync_prevents_stale_poll_race_conditions(self):
+        # 1. Menu closed before hover poll sees pointer outside (even at 0s)
+        widget = self._make_mock_widget("codex")
+        widget.rotate_interval_seconds = 0
+        widget._hovered = True
+        widget._menu_open = True
+        widget.root.winfo_pointerxy.return_value = (500, 500)
+        widget._menu_closed()
+        self.assertFalse(widget._hovered)
+        self.assertEqual(widget.active_provider, "codex")
+        widget._update_hover()
+        self.assertEqual(widget.active_provider, "codex")
+
+        # 2. Locked right-click drag released outside before hover poll sees leave (even at 0s)
+        widget = self._make_mock_widget("codex")
+        widget.rotate_interval_seconds = 0
+        widget.movement_locked.get.return_value = True
+        widget._hovered = True
+        widget._mouse_events.put(("down", 120, 120))
+        widget._mouse_events.put(("move", 500, 500))
+        widget._mouse_events.put(("up", 500, 500))
+        widget.root.winfo_pointerxy.return_value = (500, 500)
+        widget._drain_mouse_events()
+        self.assertFalse(widget._hovered)
+        self.assertIsNone(widget.drag_origin)
+        self.assertEqual(widget.active_provider, "codex")
+        widget._update_hover()
+        self.assertEqual(widget.active_provider, "codex")
+
+        # 3. Reset result arrives before hover poll sees pointer outside (even at 0s)
+        widget = self._make_mock_widget("codex")
+        widget.rotate_interval_seconds = 0
+        widget._hovered = True
+        widget.resetting = True
+        widget.root.winfo_pointerxy.return_value = (500, 500)
+        widget.reset_results.put(("ok", "nothingToReset"))
+        with (
+            mock.patch.object(codex_settings, "save_pending_reset"),
+            mock.patch.object(ai_widget.messagebox, "showinfo"),
+            mock.patch.object(widget, "_refresh_provider"),
+        ):
+            widget._drain_reset_results()
+        self.assertFalse(widget._hovered)
+        self.assertFalse(widget.resetting)
+        self.assertEqual(widget.active_provider, "codex")
+        widget._update_hover()
+        self.assertEqual(widget.active_provider, "codex")
+
+        # 4. Auto-rotate tick fires right after pointer enters widget before hover poll
+        widget = self._make_mock_widget("codex")
+        widget._hovered = False
+        widget.root.winfo_pointerxy.return_value = (120, 120)
+        widget._auto_rotate_tick()
+        self.assertTrue(widget._hovered)
+        self.assertEqual(widget.active_provider, "codex")
+
+        # 5. Pending right-button down in queue prevents hover poll from switching on drag start
+        widget = self._make_mock_widget("codex")
+        widget.rotate_interval_seconds = 0
+        widget._hovered = True
+        widget._right_captured = True
+        widget._mouse_events.put(("down", 120, 120))
+        widget.root.winfo_pointerxy.return_value = (500, 500)
+        widget._update_hover()
+        self.assertIsNotNone(widget.drag_origin)
+        self.assertEqual(widget.active_provider, "codex")
+
+        # 6. Locked drag released inside widget, then pointer leaves before queue drains -> switches once
+        widget = self._make_mock_widget("codex")
+        widget.rotate_interval_seconds = 0
+        widget.movement_locked.get.return_value = True
+        widget._hovered = True
+        widget._mouse_events.put(("down", 120, 120))
+        widget._mouse_events.put(("move", 500, 500))
+        widget._mouse_events.put(("up", 120, 120))
+        widget.root.winfo_pointerxy.return_value = (500, 500)
+        widget._drain_mouse_events()
+        self.assertFalse(widget._hovered)
+        self.assertIsNone(widget.drag_origin)
+        self.assertEqual(widget.active_provider, "gemini")
+
+        # 7. Auto-rotate tick draining a drag-release-inside + leave switches only once
+        widget = self._make_mock_widget("codex")
+        widget.rotate_interval_seconds = 10
+        widget.movement_locked.get.return_value = True
+        widget._hovered = True
+        widget._mouse_events.put(("down", 120, 120))
+        widget._mouse_events.put(("move", 500, 500))
+        widget._mouse_events.put(("up", 120, 120))
+        widget.root.winfo_pointerxy.return_value = (500, 500)
+        widget._auto_rotate_tick()
+        self.assertFalse(widget._hovered)
+        self.assertEqual(widget.active_provider, "gemini")
+        self.assertIsNotNone(widget._rotate_after_id)
+
+        # 8. Two queued drags (first released inside, second released outside) keep provider unchanged
+        widget = self._make_mock_widget("codex")
+        widget.rotate_interval_seconds = 0
+        widget.movement_locked.get.return_value = True
+        widget._hovered = True
+        widget._mouse_events.put(("down", 120, 120))
+        widget._mouse_events.put(("move", 500, 500))
+        widget._mouse_events.put(("up", 120, 120))
+        widget._mouse_events.put(("down", 120, 120))
+        widget._mouse_events.put(("move", 500, 500))
+        widget._mouse_events.put(("up", 500, 500))
+        widget.root.winfo_pointerxy.return_value = (500, 500)
+        widget._drain_mouse_events()
+        self.assertFalse(widget._hovered)
+        self.assertIsNone(widget.drag_origin)
+        self.assertEqual(widget.active_provider, "codex")
+
+    def test_combined_widget_passes_middle_button_events_through(self):
+        import ctypes
+        from common.widget_base import _MouseHookData
+
+        widget = self._make_mock_widget("codex")
+        widget._input_api = mock.Mock()
+        widget._input_api.CallNextHookEx.return_value = 42
+        widget._input_api.IsWindowVisible.return_value = 1
+        widget._input_hwnd = 1
+        widget._right_captured = False
+        widget._menu_open = False
+
+        def rectangle(_hwnd, pointer):
+            pointer._obj.left, pointer._obj.top = 100, 100
+            pointer._obj.right, pointer._obj.bottom = 378, 138
+            return 1
+
+        widget._input_api.GetWindowRect.side_effect = rectangle
+        data = _MouseHookData()
+        data.pt.x, data.pt.y = 120, 120
+        self.assertEqual(widget._mouse_hook(0, 0x207, ctypes.addressof(data)), 42)
+        self.assertEqual(widget._mouse_hook(0, 0x208, ctypes.addressof(data)), 42)
+        self.assertTrue(widget._mouse_events.empty())
         self.assertEqual(widget.active_provider, "codex")
 
 

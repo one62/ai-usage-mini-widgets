@@ -85,7 +85,6 @@ class BaseUsageWidget:
 
     APP_TITLE = "Usage"
     RUN_VALUE = ""
-    MIDDLE_CLICK_ENABLED = False
 
     def _init_base(self, *, script_path: Path) -> None:
         enable_dpi_awareness()
@@ -179,7 +178,7 @@ class BaseUsageWidget:
     def _open_app(self) -> None:
         pass
 
-    def _on_middle_click(self) -> None:
+    def _on_hover_changed(self, hovered: bool) -> None:
         pass
 
     def _render(self, snapshot) -> None:
@@ -693,7 +692,6 @@ class BaseUsageWidget:
         self._input_hwnd = api.GetAncestor(self.root.winfo_id(), 2)  # GA_ROOT
         self._mouse_events = queue.SimpleQueue()
         self._right_captured = False
-        self._middle_captured = False
         self._menu_open = False
         self._menu_hwnd = None
         self._dragged = False
@@ -781,7 +779,7 @@ class BaseUsageWidget:
             return self._input_api.CallNextHookEx(None, code, message, data)
         if message == 0x200 and not self._right_captured:
             return self._input_api.CallNextHookEx(None, code, message, data)
-        if message in (0x200, 0x201, 0x204, 0x205, 0x207, 0x208, 0x20B):
+        if message in (0x200, 0x201, 0x204, 0x205, 0x207, 0x20B):
             point = ctypes.cast(data, ctypes.POINTER(_MouseHookData)).contents.pt
             x, y = point.x, point.y
             if self._menu_open:
@@ -810,30 +808,6 @@ class BaseUsageWidget:
                     return 1
                 if message == 0x200:
                     self._mouse_events.put(("move", x, y))
-            elif getattr(self, "MIDDLE_CLICK_ENABLED", False):
-                if message == 0x207:  # WM_MBUTTONDOWN
-                    if getattr(self, "_middle_captured", False):
-                        self._middle_captured = False
-                    rect = _Rect()
-                    if (
-                        self._input_api.IsWindowVisible(self._input_hwnd)
-                        and self._input_api.GetWindowRect(self._input_hwnd, ctypes.byref(rect))
-                        and rect.left <= x < rect.right
-                        and rect.top <= y < rect.bottom
-                    ):
-                        self._middle_captured = True
-                        return 1
-                elif message == 0x208 and getattr(self, "_middle_captured", False):  # WM_MBUTTONUP
-                    self._middle_captured = False
-                    rect = _Rect()
-                    if (
-                        self._input_api.IsWindowVisible(self._input_hwnd)
-                        and self._input_api.GetWindowRect(self._input_hwnd, ctypes.byref(rect))
-                        and rect.left <= x < rect.right
-                        and rect.top <= y < rect.bottom
-                    ):
-                        self._mouse_events.put(("middle_click", x, y))
-                    return 1
         return self._input_api.CallNextHookEx(None, code, message, data)
 
     def _dismiss_menu_outside(self, x: int, y: int) -> None:
@@ -844,52 +818,69 @@ class BaseUsageWidget:
             return
         self._mouse_events.put(("dismiss", x, y))
 
-    def _drain_mouse_events(self) -> None:
-        if getattr(self, "_closing", False):
-            return
-        pending_move: tuple[int, int] | None = None
-        while True:
-            try:
-                action, x, y = self._mouse_events.get_nowait()
-            except queue.Empty:
-                break
-            if action == "move":
-                if self.drag_origin is not None:
+    def _process_mouse_events(self) -> bool:
+        if getattr(self, "_closing", False) or getattr(self, "_processing_mouse_events", False):
+            return False
+        events = getattr(self, "_mouse_events", None)
+        if events is None:
+            return False
+        self._processing_mouse_events = True
+        sync_after_queue = False
+        try:
+            pending_move: tuple[int, int] | None = None
+            while True:
+                try:
+                    action, x, y = events.get_nowait()
+                except queue.Empty:
+                    break
+                if action == "move":
+                    if self.drag_origin is not None:
+                        dx, dy = abs(x - self._right_start[0]), abs(y - self._right_start[1])
+                        if dx >= self._drag_threshold[0] or dy >= self._drag_threshold[1]:
+                            self._dragged = True
+                        if self._dragged and not self.movement_locked.get():
+                            pending_move = (x, y)
+                    continue
+                if pending_move is not None:
+                    self._move_widget(*pending_move)
+                    pending_move = None
+                if action == "dismiss":
+                    self.menu.close()
+                elif action == "cancel":
+                    if self.drag_origin is not None:
+                        self._sync_hover_state(point=(x, y))
+                    self.drag_origin = None
+                elif action == "down":
+                    self._right_start = (x, y)
+                    self.drag_origin = (x - self.root.winfo_x(), y - self.root.winfo_y())
+                    self._dragged = False
+                elif self.drag_origin is not None:
                     dx, dy = abs(x - self._right_start[0]), abs(y - self._right_start[1])
                     if dx >= self._drag_threshold[0] or dy >= self._drag_threshold[1]:
                         self._dragged = True
                     if self._dragged and not self.movement_locked.get():
-                        pending_move = (x, y)
-                continue
+                        self._move_widget(x, y)
+                    if action == "up":
+                        self._sync_hover_state(point=(x, y))
+                        self.drag_origin = None
+                        if not self._dragged:
+                            self._show_menu(x, y)
+                        else:
+                            sync_after_queue = True
             if pending_move is not None:
                 self._move_widget(*pending_move)
-                pending_move = None
-            if action == "dismiss":
-                self.menu.close()
-            elif action == "middle_click":
-                self._on_middle_click()
-            elif action == "cancel":
-                self.drag_origin = None
-            elif action == "down":
-                self._right_start = (x, y)
-                self.drag_origin = (x - self.root.winfo_x(), y - self.root.winfo_y())
-                self._dragged = False
-            elif self.drag_origin is not None:
-                dx, dy = abs(x - self._right_start[0]), abs(y - self._right_start[1])
-                if dx >= self._drag_threshold[0] or dy >= self._drag_threshold[1]:
-                    self._dragged = True
-                if self._dragged and not self.movement_locked.get():
-                    self._move_widget(x, y)
-                if action == "up":
-                    self.drag_origin = None
-                    if not self._dragged:
-                        self._show_menu(x, y)
-        if pending_move is not None:
-            self._move_widget(*pending_move)
+        finally:
+            self._processing_mouse_events = False
+        return sync_after_queue
+
+    def _drain_mouse_events(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if self._process_mouse_events():
+            self._sync_hover_state()
         active = (
             self.drag_origin is not None
             or getattr(self, "_right_captured", False)
-            or getattr(self, "_middle_captured", False)
             or getattr(self, "_menu_open", False)
         )
         self.root.after(10 if active else 50, self._drain_mouse_events)
@@ -914,6 +905,7 @@ class BaseUsageWidget:
         pass
 
     def _menu_closed(self) -> None:
+        self._sync_hover_state()
         self._menu_open = False
         self._menu_hwnd = None
         self._ensure_topmost()
@@ -967,7 +959,12 @@ class BaseUsageWidget:
         self._ensure_hover_timer()
 
     def _needs_hover_polling(self) -> bool:
-        return bool(self.hover_transparency_enabled.get() or self.always_on_top.get())
+        hover_var = getattr(self, "hover_transparency_enabled", None)
+        topmost_var = getattr(self, "always_on_top", None)
+        return bool(
+            (hover_var is not None and hover_var.get())
+            or (topmost_var is not None and topmost_var.get())
+        )
 
     def _ensure_hover_timer(self) -> None:
         if getattr(self, "_closing", False):
@@ -980,6 +977,35 @@ class BaseUsageWidget:
             if self._hovered:
                 self._hovered = False
                 self._apply_transparency(self.transparency.get())
+                self._on_hover_changed(False)
+
+    def _sync_hover_state(self, point: tuple[int, int] | None = None) -> bool:
+        """Synchronously refresh hover state from pointer coordinates."""
+        if getattr(self, "_closing", False) or not self._needs_hover_polling():
+            return False
+        if point is None and not getattr(self, "_processing_mouse_events", False):
+            self._process_mouse_events()
+        x, y = self.root.winfo_pointerxy() if point is None else point
+        left, top = self.root.winfo_rootx(), self.root.winfo_rooty()
+        hovered = (
+            left <= x < left + self.root.winfo_width()
+            and top <= y < top + self.root.winfo_height()
+        )
+        if hovered == getattr(self, "_hovered", False):
+            return False
+        self._hovered = hovered
+        if getattr(self, "transparency", None) is not None:
+            self._apply_transparency(self.transparency.get())
+        topmost_var = getattr(self, "always_on_top", None)
+        if (
+            hovered
+            and not getattr(self, "_menu_open", False)
+            and topmost_var is not None
+            and topmost_var.get()
+        ):
+            self.root.attributes("-topmost", True)
+        self._on_hover_changed(hovered)
+        return True
 
     def _update_hover(self) -> None:
         """Poll coordinates because the click-through window receives no enter events."""
@@ -990,18 +1016,9 @@ class BaseUsageWidget:
             if self._hovered:
                 self._hovered = False
                 self._apply_transparency(self.transparency.get())
+                self._on_hover_changed(False)
             return
-        x, y = self.root.winfo_pointerxy()
-        left, top = self.root.winfo_rootx(), self.root.winfo_rooty()
-        hovered = (
-            left <= x < left + self.root.winfo_width()
-            and top <= y < top + self.root.winfo_height()
-        )
-        if hovered != self._hovered:
-            self._hovered = hovered
-            self._apply_transparency(self.transparency.get())
-            if hovered and not self._menu_open and self.always_on_top.get():
-                self.root.attributes("-topmost", True)
+        self._sync_hover_state()
         self._hover_after_id = self.root.after(80, self._update_hover)
 
     def _toggle_autostart(self) -> None:
