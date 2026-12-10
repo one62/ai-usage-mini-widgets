@@ -66,7 +66,7 @@ def _make_gemini_snapshot(*, five_pct=40, week_pct=80):
     return gemini_usage.UsageSnapshot(
         plan="Google AI Pro",
         account_email="gemini@example.com",
-        five_hour=gemini_usage.LimitWindow(five_pct, 1_700_001_000),
+        five_hour=gemini_usage.LimitWindow(five_pct, 1_700_001_000) if five_pct is not None else None,
         seven_day=gemini_usage.LimitWindow(week_pct, 1_700_600_000),
         claude_gpt_five_hour=gemini_usage.LimitWindow(15, 1_700_001_000),
         claude_gpt_seven_day=gemini_usage.LimitWindow(50, 1_700_600_000),
@@ -105,7 +105,6 @@ def _build_headless_widget(active_provider="codex") -> UsageWidget:
     widget.reset_results = queue.Queue()
     widget._reset_drain_after_id = None
     widget._drain_results_after_id = None
-    widget._full_width = WINDOW_WIDTH
     widget._build()
     return widget
 
@@ -232,8 +231,7 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget.logo_label = mock.Mock()
         widget._logos = {"codex": "codex-img", "gemini": "gemini-img"}
         widget.reset_status = mock.Mock()
-        widget._full_width = 278
-        widget._fit_content_width = mock.Mock()
+        widget._set_metric_layout = mock.Mock()
         widget._ensure_topmost = mock.Mock()
         return widget
 
@@ -534,27 +532,36 @@ class CombinedWidgetUITests(unittest.TestCase):
             widget.providers["codex"].snapshot = codex_weekly_only
             widget.providers["gemini"].snapshot = gemini_snap
 
-            full_width = widget._full_width
-            self.assertGreaterEqual(full_width, WINDOW_WIDTH)
-
-            # Codex weekly-only hides 5H section but keeps window width steady.
             widget._render_active_provider()
+            full_width = widget._content_width
+            self.assertGreaterEqual(full_width, WINDOW_WIDTH)
             self.assertFalse(bool(widget.five_section.winfo_manager()))
+            self.assertEqual(widget.header.pack_slaves(), [
+                widget.logo_label, widget.five_hour_gap, widget.week_section,
+            ])
+            self.assertEqual(widget.five_hour_gap.winfo_reqwidth(), widget.five_section.winfo_reqwidth())
             self.assertEqual(widget.week_title.cget("fg"), usage_color(30))
             self.assertEqual(widget.week_label.cget("fg"), usage_color(30))
-            self.assertEqual(widget.root.winfo_width() or full_width, full_width)
 
-            # Switch to Gemini: 5H section reappears and both 5H & WK use usage_color.
             widget.switch_provider("gemini", manual=True)
             self.assertTrue(bool(widget.five_section.winfo_manager()))
+            self.assertFalse(bool(widget.five_hour_gap.winfo_manager()))
+            self.assertEqual(widget._content_width, full_width)
             self.assertEqual(widget.five_title.cget("fg"), usage_color(40))
             self.assertEqual(widget.five_label.cget("text"), "40%")
             self.assertEqual(widget.five_label.cget("fg"), usage_color(40))
             self.assertEqual(widget.week_title.cget("fg"), usage_color(85))
             self.assertEqual(widget.week_label.cget("text"), "85%")
             self.assertEqual(widget.week_label.cget("fg"), usage_color(85))
-            widget.root.update_idletasks()
-            self.assertEqual(widget.root.winfo_reqwidth(), full_width)
+
+            widget.providers["gemini"].snapshot = _make_gemini_snapshot(five_pct=None)
+            widget._render_active_provider()
+            self.assertEqual(widget.header.pack_slaves(), [widget.logo_label, widget.week_section])
+            weekly_width = widget._content_width
+            self.assertLess(weekly_width, full_width)
+            widget.switch_provider("codex", manual=True)
+            self.assertEqual(widget._content_width, weekly_width)
+            widget.switch_provider("gemini", manual=True)
 
             # None values fall back to TEXT.
             widget.providers["gemini"].snapshot = gemini_usage.UsageSnapshot(
@@ -572,6 +579,48 @@ class CombinedWidgetUITests(unittest.TestCase):
             self.assertEqual(widget.five_label.cget("fg"), TEXT)
             self.assertEqual(widget.week_title.cget("fg"), TEXT)
             self.assertEqual(widget.week_label.cget("fg"), TEXT)
+        finally:
+            widget.root.destroy()
+
+    def test_restoring_weekly_right_edge_starts_at_logo_width(self):
+        enable_dpi_awareness()
+        load_bundled_fonts()
+        widget = _build_headless_widget("codex")
+        try:
+            self.assertEqual(widget.header.pack_slaves(), [widget.logo_label])
+            self.assertLess(widget._content_width, WINDOW_WIDTH)
+            weekly_snapshot = _make_codex_snapshot(weekly_only=True)
+            widget.providers["codex"].snapshot = weekly_snapshot
+            widget._render_active_provider()
+            weekly_width = widget._content_width
+            widget.providers["codex"].snapshot = None
+            widget._render_active_provider()
+
+            right, bottom = widget.root.winfo_screenwidth(), widget.root.winfo_screenheight()
+            work_area = (0, 0, right, bottom)
+            widget.settings.x = right - weekly_width
+            widget.settings.y = 24
+            with mock.patch("common.widget_base.monitor_work_area", return_value=work_area):
+                widget.root.overrideredirect(True)
+                widget._restore_position()
+                widget.root.deiconify()
+                widget.root.update_idletasks()
+                self.assertEqual(widget.root.winfo_x(), widget.settings.x)
+                widget.providers["codex"].refreshing = True
+                widget._render_active_provider()
+                widget.root.update_idletasks()
+                self.assertEqual(widget.header.pack_slaves(), [widget.logo_label, widget.loading_section])
+                self.assertIsNotNone(widget._loading_after_id)
+                self.assertLess(widget._content_width, weekly_width)
+                self.assertEqual(widget.root.winfo_x(), widget.settings.x)
+                widget.providers["codex"].refreshing = False
+                widget.providers["codex"].snapshot = weekly_snapshot
+                widget._render_active_provider()
+                widget.root.update_idletasks()
+                self.assertEqual(widget.header.pack_slaves(), [widget.logo_label, widget.week_section])
+                self.assertIsNone(widget._loading_after_id)
+                self.assertEqual(widget.root.winfo_x(), widget.settings.x)
+                self.assertEqual(widget._content_width, weekly_width)
         finally:
             widget.root.destroy()
 

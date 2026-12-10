@@ -141,6 +141,7 @@ class CommonHelpersTests(unittest.TestCase):
         widget.root.after.return_value = "regular-timer"
         widget.menu = mock.Mock()
         widget.reset_compact = mock.Mock()
+        widget._set_metric_layout = mock.Mock()
         widget.connection_status_index = 1
         widget.refreshing = False
         widget.snapshot = None
@@ -149,6 +150,7 @@ class CommonHelpersTests(unittest.TestCase):
 
         widget._handle_connection_error("auth error", auth_required=True)
 
+        widget._set_metric_layout.assert_called_once_with(five_hour=False, weekly=False)
         widget.root.after_cancel.assert_called_once_with("timer-1")
         self.assertIsNone(widget.recovery_after_id)
         self.assertEqual(widget._scheduled_after_id, "regular-timer")
@@ -178,6 +180,7 @@ class CommonHelpersTests(unittest.TestCase):
         widget.root.after.return_value = "recovery-1"
         widget.menu = mock.Mock()
         widget.reset_compact = mock.Mock()
+        widget._set_metric_layout = mock.Mock()
         widget.connection_status_index = 1
         widget.refreshing = False
         widget.snapshot = None

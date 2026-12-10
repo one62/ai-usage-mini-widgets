@@ -82,7 +82,7 @@ class UsageWidget(BaseUsageWidget):
         self.menu.add_separator()
         self.menu.add_command(label="Antigravity 열기", command=self._open_antigravity)
         self.menu.add_command(label="종료", command=self._exit_by_user)
-        self._fit_content_width()
+        self._fit_content_width(min_width=0)
 
     def _open_antigravity(self) -> None:
         try:
@@ -132,6 +132,8 @@ class UsageWidget(BaseUsageWidget):
 
     def _render(self, snapshot: UsageSnapshot) -> None:
         five = snapshot.five_hour
+        week = snapshot.seven_day
+        self._set_metric_layout(five_hour=five is not None, weekly=five is not None or week is not None)
         self._render_metric_window(
             title_label=self.five_title,
             value_label=self.five_label,
@@ -140,7 +142,6 @@ class UsageWidget(BaseUsageWidget):
             used_percent=five.used_percent if five else None,
             resets_at=five.resets_at if five else None,
         )
-        week = snapshot.seven_day
         self._render_metric_window(
             title_label=self.week_title,
             value_label=self.week_label,

@@ -36,7 +36,6 @@ from ai_settings import (
 from common.widget_base import (
     MUTED,
     TEXT,
-    WINDOW_WIDTH,
     YELLOW,
     BaseUsageWidget,
     PopupMenu,
@@ -100,7 +99,6 @@ class UsageWidget(BaseUsageWidget):
             self.reset_state_unreadable = True
         self.reset_results: queue.Queue[tuple[str, object]] = queue.Queue()
         self._reset_drain_after_id: str | None = None
-        self._full_width = WINDOW_WIDTH
         self._build()
         self._finalize_init()
 
@@ -239,8 +237,7 @@ class UsageWidget(BaseUsageWidget):
             self.menus[key] = menu
             self._menu_indices[key] = indices
 
-        self._fit_content_width()
-        self._full_width = max(WINDOW_WIDTH, self.header.winfo_reqwidth() + 16)
+        self._fit_content_width(min_width=0)
         self._render_active_provider()
 
     @staticmethod
@@ -325,7 +322,7 @@ class UsageWidget(BaseUsageWidget):
         if key == self.active_provider:
             self._sync_active_aliases()
             if rt.snapshot is None:
-                self.reset_compact.configure(text="…", fg=MUTED)
+                self._set_metric_layout(five_hour=False, weekly=False, loading=True)
         threading.Thread(target=self._fetch_provider_worker, args=(key, generation), daemon=True).start()
         rt.watchdog_after_id = self.root.after(
             50_000, lambda k=key, g=generation: self._fetch_provider_watchdog(k, g)
@@ -386,9 +383,7 @@ class UsageWidget(BaseUsageWidget):
                     rt.snapshot = payload
                     self._update_provider_connection_status(key)
                     self._update_provider_menu(key, payload)
-                    if key == self.active_provider:
-                        self._sync_active_aliases()
-                        self._render_active_provider()
+                    self._render_active_provider()
                     rt.scheduled_after_id = self.root.after(
                         60_000, lambda k=key: self._scheduled_provider_refresh(k)
                     )
@@ -427,6 +422,8 @@ class UsageWidget(BaseUsageWidget):
             self._update_reset_menu()
         if key == self.active_provider:
             self._sync_active_aliases()
+            if rt.snapshot is None:
+                self._set_metric_layout(five_hour=False, weekly=False)
             self._render_provider_connection_issue(key)
         if auth_required:
             rt.scheduled_after_id = self.root.after(
@@ -509,21 +506,6 @@ class UsageWidget(BaseUsageWidget):
         else:
             label.configure(text="offline", fg=MUTED)
 
-    def _connection_issue_label(self) -> Label:
-        if self.active_provider == "codex" and not self.five_section.winfo_manager():
-            return self.week_reset
-        return self.reset_compact
-
-    def _set_five_hour_visible(self, visible: bool) -> None:
-        if visible == bool(self.five_section.winfo_manager()):
-            return
-        anchor = getattr(self, "week_title", None)
-        if visible and anchor is not None:
-            self.five_section.pack(side="left", before=anchor.master)
-        else:
-            self.five_section.pack_forget()
-        self._fit_content_width(min_width=getattr(self, "_full_width", WINDOW_WIDTH))
-
     def _render_active_provider(self) -> None:
         key = self.active_provider
         self._sync_active_aliases()
@@ -536,65 +518,38 @@ class UsageWidget(BaseUsageWidget):
             if self.resetting and hasattr(self, "reset_status"):
                 self.reset_status.place(x=0, y=0, relwidth=1, relheight=1)
                 self.reset_status.lift()
-            self._render_codex_header(rt.snapshot)
         else:
             if hasattr(self, "reset_status"):
                 self.reset_status.place_forget()
-            self._render_gemini_header(rt.snapshot)
+
+        self._render_provider_metrics()
 
         if rt.connection_failed or rt.last_error:
             self._render_provider_connection_issue(key)
-        elif rt.snapshot is None and rt.refreshing:
-            self.reset_compact.configure(text="…", fg=MUTED)
 
-    def _render_codex_header(self, snapshot) -> None:
-        if snapshot is None:
-            self._set_five_hour_visible(True)
-            self._render_metric_window(
-                title_label=self.five_title,
-                value_label=self.five_label,
-                reset_label=self.reset_compact,
-                meter=self.five_meter,
-                used_percent=None,
-                resets_at=None,
-            )
-            self._render_metric_window(
-                title_label=self.week_title,
-                value_label=self.week_label,
-                reset_label=self.week_reset,
-                meter=self.week_meter,
-                used_percent=None,
-                resets_at=None,
-                weekly=True,
-            )
-            return
+    def _render_provider_metrics(self) -> None:
+        codex = self.providers["codex"].snapshot
+        gemini = self.providers["gemini"].snapshot
+        codex_five, codex_week = codex.metric_windows if codex is not None else (None, None)
+        gemini_five = gemini.five_hour if gemini is not None else None
+        gemini_week = gemini.seven_day if gemini is not None else None
+        codex_has_usage = codex_five is not None or codex_week is not None
+        show_codex_five = codex_has_usage and codex.has_five_hour_limit is not False
+        show_gemini_five = gemini_five is not None
 
-        five_hour, weekly = snapshot.metric_windows
-        five_hour_visible = snapshot.has_five_hour_limit
-        if five_hour_visible is not None:
-            self._set_five_hour_visible(five_hour_visible)
-        self._render_metric_window(
-            title_label=self.five_title,
-            value_label=self.five_label,
-            reset_label=self.reset_compact,
-            meter=self.five_meter,
-            used_percent=five_hour.used_percent if five_hour else None,
-            resets_at=five_hour.resets_at if five_hour else None,
+        if self.active_provider == "codex":
+            five, week = codex_five, codex_week
+            show_five, other_shows_five = show_codex_five, show_gemini_five
+        else:
+            five, week = gemini_five, gemini_week
+            show_five, other_shows_five = show_gemini_five, show_codex_five
+
+        self._set_metric_layout(
+            five_hour=show_five,
+            weekly=five is not None or week is not None,
+            reserve_five_hour=week is not None and not show_five and other_shows_five,
+            loading=self.snapshot is None and self.refreshing,
         )
-        self._render_metric_window(
-            title_label=self.week_title,
-            value_label=self.week_label,
-            reset_label=self.week_reset,
-            meter=self.week_meter,
-            used_percent=weekly.used_percent if weekly else None,
-            resets_at=weekly.resets_at if weekly else None,
-            weekly=True,
-        )
-
-    def _render_gemini_header(self, snapshot) -> None:
-        self._set_five_hour_visible(True)
-        five = snapshot.five_hour if snapshot is not None else None
-        week = snapshot.seven_day if snapshot is not None else None
         self._render_metric_window(
             title_label=self.five_title,
             value_label=self.five_label,

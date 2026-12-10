@@ -514,6 +514,8 @@ def _parse_summary_groups(
 
 def _parse_client_model_configs(
     configs: list[Any],
+    gemini_weekly: LimitWindow | None,
+    third_party_weekly: LimitWindow | None,
 ) -> tuple[LimitWindow | None, LimitWindow | None, LimitWindow | None, LimitWindow | None]:
     gemini_5h: LimitWindow | None = None
     gemini_7d: LimitWindow | None = None
@@ -569,6 +571,18 @@ def _parse_client_model_configs(
         weekly_win = _window_from_quota_obj(weekly_obj) if weekly_obj else None
 
         cadence = _classify_bucket_cadence(short_obj) or _classify_bucket_cadence(entry)
+        if cadence is None and short_win is not None and short_win.resets_at is not None:
+            known_weekly = gemini_weekly if is_gemini else third_party_weekly
+            # The generic quotaInfo can repeat the weekly quota without a cadence.
+            if (
+                short_win == weekly_win
+                or short_win == known_weekly
+                or (
+                    (weekly_win is not None or known_weekly is not None)
+                    and short_win.resets_at > time.time() + 5 * 3600
+                )
+            ):
+                cadence = "weekly"
         if short_win is not None and cadence == "weekly":
             weekly_win = _pick_more_constrained(weekly_win, short_win)
             short_win = None
@@ -615,7 +629,7 @@ def parse_user_quota(
     if not isinstance(configs, list):
         configs = user_status.get("buckets") if isinstance(user_status.get("buckets"), list) else []
 
-    g5_cfg, g7_cfg, c5_cfg, c7_cfg = _parse_client_model_configs(configs)
+    g5_cfg, g7_cfg, c5_cfg, c7_cfg = _parse_client_model_configs(configs, g7_sum, c7_sum)
 
     five_hour = g5_sum or g5_cfg
     seven_day = g7_sum or g7_cfg

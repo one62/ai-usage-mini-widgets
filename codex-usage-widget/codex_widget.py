@@ -127,7 +127,7 @@ class UsageWidget(BaseUsageWidget):
         self.menu.add_separator()
         self.menu.add_command(label="ChatGPT 데스크톱 열기", command=self._open_chatgpt)
         self.menu.add_command(label="종료", command=self._exit_by_user)
-        self._fit_content_width()
+        self._fit_content_width(min_width=0)
 
     def _open_chatgpt(self) -> None:
         try:
@@ -332,19 +332,6 @@ class UsageWidget(BaseUsageWidget):
             self._update_reset_menu()
             self.refresh()
 
-    def _connection_issue_label(self) -> Label:
-        return self.reset_compact if self.five_section.winfo_manager() else self.week_reset
-
-    def _set_five_hour_visible(self, visible: bool) -> None:
-        if visible == bool(self.five_section.winfo_manager()):
-            return
-        if visible:
-            self.five_section.pack(side="left", before=self.week_title.master)
-            self._fit_content_width()
-        else:
-            self.five_section.pack_forget()
-            self._fit_content_width(min_width=0)
-
     def _update_time_labels(self) -> None:
         snapshot = self.snapshot
         if snapshot is None:
@@ -361,9 +348,11 @@ class UsageWidget(BaseUsageWidget):
 
     def _render(self, snapshot: UsageSnapshot) -> None:
         five_hour, weekly = snapshot.metric_windows
-        five_hour_visible = snapshot.has_five_hour_limit
-        if five_hour_visible is not None:
-            self._set_five_hour_visible(five_hour_visible)
+        has_usage = five_hour is not None or weekly is not None
+        self._set_metric_layout(
+            five_hour=has_usage and snapshot.has_five_hour_limit is not False,
+            weekly=has_usage,
+        )
         self._render_metric_window(
             title_label=self.five_title,
             value_label=self.five_label,

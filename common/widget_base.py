@@ -214,7 +214,7 @@ class BaseUsageWidget:
         self._update_connection_status()
         self._on_refresh_state_changed()
         if self.snapshot is None:
-            self.reset_compact.configure(text="…", fg=MUTED)
+            self._set_metric_layout(five_hour=False, weekly=False, loading=True)
         threading.Thread(target=self._fetch_worker, args=(generation,), daemon=True).start()
         self._watchdog_after_id = self.root.after(50_000, lambda: self._fetch_watchdog(generation))
         self._ensure_drain_results()
@@ -297,6 +297,8 @@ class BaseUsageWidget:
         self._update_connection_status()
         self._on_refresh_state_changed()
         self.failure_count += 1
+        if self.snapshot is None:
+            self._set_metric_layout(five_hour=False, weekly=False)
         self._render_connection_issue()
         if auth_required:
             self._scheduled_after_id = self.root.after(60_000, self._scheduled_refresh)
@@ -318,6 +320,9 @@ class BaseUsageWidget:
             label.configure(text="offline", fg=MUTED)
 
     def _connection_issue_label(self) -> tk.Label:
+        five_section = getattr(self, "five_section", None)
+        if five_section is not None and not five_section.winfo_manager():
+            return self.week_reset
         return self.reset_compact
 
     def _on_connection_status_click(self) -> None:
@@ -408,6 +413,15 @@ class BaseUsageWidget:
 
         percent_font = tkfont.Font(self.root, family=BOLD_FONT_FAMILY, size=9)
         reset_font = tkfont.Font(self.root, family=FONT_FAMILY, size=9)
+        self.loading_section = tk.Frame(
+            header, bg=BG, width=reset_font.measure("loading..."), height=reset_font.metrics("linespace")
+        )
+        self.loading_section.pack_propagate(False)
+        self.loading_label = tk.Label(
+            self.loading_section, anchor="w", bg=BG, fg=MUTED, font=reset_font, bd=0, padx=0, pady=0
+        )
+        self.loading_label.pack(fill="both", expand=True)
+        self._loading_after_id: str | None = None
 
         def add_right_aligned_label(
             parent: tk.Frame,
@@ -477,7 +491,6 @@ class BaseUsageWidget:
             return title_label, value_label
 
         self.five_section = tk.Frame(header, bg=BG)
-        self.five_section.pack(side="left")
         self.five_title, self.five_label = add_metric_labels(
             self.five_section,
             "5H",
@@ -501,23 +514,26 @@ class BaseUsageWidget:
 
         tk.Frame(self.five_section, bg="#56525F", width=1, height=18).pack(side="left", padx=(0, 5))
 
+        self.five_hour_gap = tk.Frame(header, bg=BG)
+        self.week_section = tk.Frame(header, bg=BG)
         self.week_title, self.week_label = add_metric_labels(
-            header,
+            self.week_section,
             "WK",
             "—%",
             "WK 100%",
             week_fg,
             percent_font,
         )
-        self.week_meter = tk.Canvas(header, width=23, height=10, bg=BG, bd=0, highlightthickness=0)
+        self.week_meter = tk.Canvas(self.week_section, width=23, height=10, bg=BG, bd=0, highlightthickness=0)
         self.week_meter.pack(side="left", padx=(3, 5))
         self.week_reset = add_right_aligned_label(
-            header,
+            self.week_section,
             "—",
             "7d 23h",
             MUTED,
             reset_font,
         )
+        self._metric_layout = (False, False, False, False)
 
     def _add_common_preference_menu_items(self, menu: PopupMenu) -> None:
         menu.add_scale(
@@ -550,12 +566,46 @@ class BaseUsageWidget:
             command=self._toggle_autostart,
         )
 
+    def _set_metric_layout(
+        self,
+        *,
+        five_hour: bool,
+        weekly: bool,
+        reserve_five_hour: bool = False,
+        loading: bool = False,
+    ) -> None:
+        layout = (five_hour, weekly, reserve_five_hour, loading)
+        if layout == self._metric_layout:
+            return
+        self._metric_layout = layout
+        self.five_section.pack_forget()
+        self.five_hour_gap.pack_forget()
+        self.week_section.pack_forget()
+        self.loading_section.pack_forget()
+        self._cancel_timer("_loading_after_id")
+        if loading:
+            self.loading_section.pack(side="left")
+            self._advance_loading(1)
+        if five_hour:
+            self.five_section.pack(side="left")
+        elif reserve_five_hour:
+            self.five_hour_gap.configure(width=self.five_section.winfo_reqwidth())
+            self.five_hour_gap.pack(side="left")
+        if weekly:
+            self.week_section.pack(side="left")
+        self._fit_content_width(min_width=WINDOW_WIDTH if five_hour or reserve_five_hour else 0)
+
+    def _advance_loading(self, dots: int) -> None:
+        self.loading_label.configure(text="loading" + "." * dots)
+        self._loading_after_id = self.root.after(350, self._advance_loading, dots % 3 + 1)
+
     def _fit_content_width(self, *, min_width: int = WINDOW_WIDTH) -> None:
         """Fit the window to fixed pixel columns measured at the current DPI."""
         self.root.update_idletasks()
         # Label columns have fixed pixel widths, so content changes cannot resize it.
         # Tk font metrics are DPI-aware because awareness is enabled before Tk starts.
         width = max(min_width, self.header.winfo_reqwidth() + 16)
+        self._content_width = width
         x, y = self.root.winfo_x(), self.root.winfo_y()
         area = monitor_work_area(x, y, width, WINDOW_HEIGHT)
         x, y = clamp_position(x, y, width, WINDOW_HEIGHT, area)
@@ -571,8 +621,7 @@ class BaseUsageWidget:
         if self.settings.x is None or self.settings.y is None:
             self._position_top_right()
             return
-        self.root.update_idletasks()
-        width = max(WINDOW_WIDTH, self.root.winfo_reqwidth(), self.root.winfo_width())
+        width = self._content_width
         x, y = self.settings.x, self.settings.y
         area = monitor_work_area(x, y, width, WINDOW_HEIGHT)
         x, y = clamp_position(x, y, width, WINDOW_HEIGHT, area)
@@ -630,13 +679,13 @@ class BaseUsageWidget:
         self._cancel_timer("_watchdog_after_id")
         self._cancel_timer("_drain_results_after_id")
         self._cancel_timer("_hover_after_id")
+        self._cancel_timer("_loading_after_id")
         self._save_preferences()
         self.root.destroy()
 
     def _position_top_right(self) -> None:
-        self.root.update_idletasks()
         screen_width = self.root.winfo_screenwidth()
-        width = max(WINDOW_WIDTH, self.root.winfo_reqwidth(), self.root.winfo_width())
+        width = self._content_width
         area = monitor_work_area(screen_width - 1, 0, width, WINDOW_HEIGHT)
         x, y = clamp_position(area[2] - width - 18, area[1] + 18, width, WINDOW_HEIGHT, area)
         self.root.geometry(f"{width}x{WINDOW_HEIGHT}+{x}+{y}")

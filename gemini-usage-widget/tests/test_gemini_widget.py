@@ -24,6 +24,7 @@ from common.widget_base import (
     MUTED,
     TEXT,
     TRACK,
+    WINDOW_WIDTH,
     YELLOW,
     enable_dpi_awareness,
     load_bundled_fonts,
@@ -267,6 +268,22 @@ class ParseUserQuotaTests(unittest.TestCase):
         self.assertIsNotNone(snapshot.claude_gpt_seven_day)
         self.assertEqual(snapshot.claude_gpt_seven_day.used_percent, 55)
         self.assertIsNotNone(snapshot.claude_gpt_seven_day.resets_at)
+
+    def test_unlabeled_model_quota_does_not_duplicate_weekly_summary(self):
+        reset = 2_000_000_000
+        quota = {"remainingFraction": 0.86, "resetTime": reset}
+        status = {
+            "cascadeModelConfigData": {
+                "clientModelConfigs": [{"label": "Gemini", "quotaInfo": quota}],
+            },
+        }
+        summary = {"groups": [{"id": "gemini", "buckets": [{"window": "weekly", **quota}]}]}
+
+        with mock.patch("antigravity_parser.time.time", return_value=reset - 3600):
+            snapshot = parse_user_quota(status, summary)
+
+        self.assertIsNone(snapshot.five_hour)
+        self.assertEqual(snapshot.seven_day, LimitWindow(14, reset))
 
     def test_parse_reset_time_supports_iso_nanos_epoch_strings_ms_and_proto_timestamp(self):
         self.assertIsInstance(_parse_reset_time("2026-11-20T09:00:00.123456789Z"), int)
@@ -686,6 +703,7 @@ class WidgetHelpersTests(unittest.TestCase):
         widget = UsageWidget.__new__(UsageWidget)
         widget.root = mock.Mock()
         widget.root.after_idle.side_effect = lambda callback: callback()
+        widget._set_metric_layout = mock.Mock()
         widget.five_title = mock.Mock()
         widget.five_label = mock.Mock()
         widget.reset_compact = mock.Mock()
@@ -797,6 +815,21 @@ class WidgetHelpersTests(unittest.TestCase):
             widget._closing = False
             widget._open_antigravity = mock.Mock()
             widget._build()
+            self.assertEqual(widget.header.pack_slaves(), [widget.logo_label])
+            logo_width = widget._content_width
+            widget._render(UsageSnapshot(
+                plan="Free",
+                account_email=None,
+                five_hour=None,
+                seven_day=LimitWindow(14, None),
+                claude_gpt_five_hour=None,
+                claude_gpt_seven_day=None,
+                credit_balance=None,
+                fetched_at=1_000_000.0,
+            ))
+            self.assertEqual(widget.header.pack_slaves(), [widget.logo_label, widget.week_section])
+            self.assertGreater(widget._content_width, logo_width)
+            self.assertLess(widget._content_width, WINDOW_WIDTH)
 
             status_entry = widget.menu.entries[widget.connection_status_index]
             self.assertEqual(status_entry["kind"], "command")
