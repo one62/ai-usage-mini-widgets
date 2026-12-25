@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import ssl
+import subprocess
 import threading
 import time
 import urllib.error
@@ -15,12 +16,15 @@ from antigravity_discovery import (
     _candidate_ports_for_process,
     _discover_language_server_processes,
     _get_all_listening_ports_win32,
+    find_agy_cli_executable,
 )
 from antigravity_parser import (
     AuthRequiredError,
     UsageError,
     UsageSnapshot,
     _account_email,
+    _is_cli_auth_error,
+    parse_cli_usage,
     parse_user_quota,
 )
 
@@ -263,6 +267,73 @@ def _cache_snapshot(
     return snapshot
 
 
+def _parse_cli_json_stdout(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end <= start:
+            return None
+        try:
+            parsed = json.loads(text[start : end + 1])
+        except ValueError:
+            return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _query_usage_via_cli(timeout: float) -> UsageSnapshot | None:
+    """Fetch current quota via `agy usage --json` when local RPC is unavailable."""
+    if timeout <= 0:
+        return None
+    executable = find_agy_cli_executable()
+    if not executable:
+        return None
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        completed = subprocess.run(
+            [executable, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=creation_flags,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UsageError(f"agy usage 실행에 실패했습니다: {exc}") from exc
+
+    parsed = _parse_cli_json_stdout(completed.stdout or "")
+    if parsed is not None:
+        return parse_cli_usage(parsed)
+
+    combined = "\n".join(
+        part.strip() for part in (completed.stderr or "", completed.stdout or "") if part and part.strip()
+    )
+    if combined and _is_cli_auth_error(combined):
+        raise AuthRequiredError(
+            "Antigravity CLI 인증에 실패했습니다. `agy` 로그인 상태를 확인해 주세요."
+        )
+    raise UsageError("agy usage 응답을 해석하지 못했습니다.")
+
+
+def _try_cli_fallback(deadline: float) -> UsageSnapshot | None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.5:
+        return None
+    try:
+        return _query_usage_via_cli(timeout=remaining)
+    except AuthRequiredError:
+        raise
+    except UsageError:
+        return None
+
+
 def query_usage(timeout: float = 15.0) -> UsageSnapshot:
     """Fetch current Gemini & Claude/GPT quota from the local Antigravity Language Server."""
     deadline = time.monotonic() + timeout
@@ -292,6 +363,9 @@ def query_usage(timeout: float = 15.0) -> UsageSnapshot:
 
     processes = _discover_language_server_processes()
     if not processes:
+        cli_snapshot = _try_cli_fallback(deadline)
+        if cli_snapshot is not None:
+            return cli_snapshot
         raise UsageError(
             "실행 중인 Antigravity를 찾을 수 없습니다. Antigravity를 실행해 주세요."
         )
@@ -374,6 +448,9 @@ def query_usage(timeout: float = 15.0) -> UsageSnapshot:
         raise AuthRequiredError(
             "Antigravity 인증에 실패했습니다. Antigravity에서 로그인 상태를 확인해 주세요."
         )
+    cli_snapshot = _try_cli_fallback(deadline)
+    if cli_snapshot is not None:
+        return cli_snapshot
     if last_error is not None:
         raise UsageError(f"Antigravity 로컬 서버에 연결하지 못했습니다: {last_error}") from last_error
     raise UsageError("Antigravity 로컬 서버 포트를 찾지 못했습니다.")

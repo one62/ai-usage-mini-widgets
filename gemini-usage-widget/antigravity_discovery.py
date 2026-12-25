@@ -172,6 +172,32 @@ def find_antigravity_executables() -> list[str]:
     return available
 
 
+def find_agy_cli_executable() -> str | None:
+    """Find the Antigravity CLI (`agy`) executable on Windows."""
+    candidates: list[Path] = []
+    override = os.environ.get("GEMINI_USAGE_WIDGET_AGY_CLI")
+    if override:
+        candidates.append(Path(override).expanduser())
+
+    for command in ("agy", "agy.exe"):
+        found = shutil.which(command)
+        if found:
+            candidates.append(Path(found))
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "agy" / "bin" / "agy.exe")
+
+    for candidate in candidates:
+        try:
+            path = candidate.resolve(strict=True)
+            if path.is_file():
+                return str(path)
+        except OSError:
+            continue
+    return None
+
+
 def _append_valid_port(ports: list[int], raw_port: Any) -> None:
     if raw_port is None or isinstance(raw_port, bool):
         return

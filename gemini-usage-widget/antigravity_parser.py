@@ -43,6 +43,26 @@ _RELATIVE_RESET_KEYS = (
 _ISO_FRAC_RE = re.compile(r"\.(\d+)")
 _NUMERIC_STR_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _DURATION_SEC_RE = re.compile(r"^(-?\d+(?:\.\d+)?)s$", re.IGNORECASE)
+_CLI_AUTH_ERROR_MARKERS = (
+    "auth",
+    "401",
+    "403",
+    "unauthor",
+    "login",
+    "log in",
+    "sign in",
+    "logged out",
+    "not authenticated",
+    "credential",
+    "token expired",
+    "expired token",
+    "missing token",
+)
+
+
+def _is_cli_auth_error(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _CLI_AUTH_ERROR_MARKERS)
 
 
 class UsageError(RuntimeError):
@@ -686,6 +706,44 @@ def parse_user_quota(
         credit_balance=credit_balance,
         fetched_at=time.time(),
     )
+
+
+def parse_cli_usage(payload: dict[str, Any]) -> UsageSnapshot:
+    """Convert `agy usage --json` output into a UsageSnapshot."""
+    if not isinstance(payload, dict):
+        raise UsageError("agy usage 응답 형식이 올바르지 않습니다.")
+
+    status = payload.get("status")
+    command = payload.get("command") if isinstance(payload.get("command"), dict) else {}
+    command_status = command.get("status")
+
+    for raw_status in (status, command_status):
+        if isinstance(raw_status, str) and raw_status.strip() and raw_status.strip().upper() != "SUCCESS":
+            detail_parts = [
+                str(value).strip()
+                for value in (
+                    payload.get("error"),
+                    payload.get("message"),
+                    command.get("error"),
+                    command.get("message"),
+                    payload.get("response"),
+                )
+                if isinstance(value, str) and value.strip()
+            ]
+            detail = " ".join(detail_parts) or f"status={raw_status.strip()}"
+            if _is_cli_auth_error(detail):
+                raise AuthRequiredError(
+                    "Antigravity CLI 인증에 실패했습니다. `agy` 로그인 상태를 확인해 주세요."
+                )
+            raise UsageError(f"agy usage 조회에 실패했습니다: {detail}")
+
+    data = command.get("data") if isinstance(command.get("data"), dict) else None
+    if data is None and isinstance(payload.get("groups"), list):
+        data = payload
+    if not isinstance(data, dict):
+        raise UsageError("agy usage 응답에 사용량 한도 정보가 없습니다.")
+
+    return parse_user_quota({}, summary_result=data)
 
 
 def _has_weekly_limits(snapshot: UsageSnapshot) -> bool:

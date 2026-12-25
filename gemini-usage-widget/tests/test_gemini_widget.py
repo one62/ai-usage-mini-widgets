@@ -42,7 +42,10 @@ from gemini_usage import (
     _discover_language_server_processes,
     _fetch_endpoint_payloads,
     _parse_reset_time,
+    _query_usage_via_cli,
+    find_agy_cli_executable,
     find_antigravity_executables,
+    parse_cli_usage,
     parse_command_line_ports,
     parse_language_server_command_line,
     parse_user_quota,
@@ -696,6 +699,217 @@ class ParseUserQuotaTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"GEMINI_USAGE_WIDGET_ANTIGRAVITY": temp}, clear=True):
                 with mock.patch("antigravity_discovery.shutil.which", return_value=None):
                     self.assertEqual(find_antigravity_executables(), [])
+
+    def test_finds_agy_cli_executable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            agy_exe = Path(temp) / "agy" / "bin" / "agy.exe"
+            agy_exe.parent.mkdir(parents=True)
+            agy_exe.touch()
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": temp}, clear=True):
+                with mock.patch("antigravity_discovery.shutil.which", return_value=None):
+                    self.assertEqual(find_agy_cli_executable(), str(agy_exe.resolve()))
+
+            override_exe = Path(temp) / "custom-agy.exe"
+            override_exe.touch()
+            with mock.patch.dict(
+                os.environ,
+                {"LOCALAPPDATA": temp, "GEMINI_USAGE_WIDGET_AGY_CLI": str(override_exe)},
+                clear=True,
+            ):
+                with mock.patch("antigravity_discovery.shutil.which", return_value=None):
+                    self.assertEqual(find_agy_cli_executable(), str(override_exe.resolve()))
+
+    def test_parses_agy_cli_usage_json_payload(self):
+        payload = {
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "Gemini Models\tWeekly Limit Remaining\t99%\t2026-12-25T10:54:39Z\n",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9888120293617249,
+                                    "reset_time": "2026-12-25T10:54:39Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.9852480888366699,
+                                    "reset_time": "2026-12-25T08:07:41Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.8984962701797485,
+                                    "reset_time": "2026-12-25T17:20:17Z",
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                },
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
+        snapshot = parse_cli_usage(payload)
+        self.assertEqual(snapshot.plan, "Antigravity")
+        self.assertIsNone(snapshot.account_email)
+        self.assertIsNone(snapshot.credit_balance)
+        self.assertEqual(snapshot.five_hour.used_percent, 1)
+        self.assertIsNotNone(snapshot.five_hour.resets_at)
+        self.assertEqual(snapshot.seven_day.used_percent, 1)
+        self.assertIsNotNone(snapshot.seven_day.resets_at)
+        self.assertEqual(snapshot.claude_gpt_five_hour.used_percent, 0)
+        self.assertIsNone(snapshot.claude_gpt_five_hour.resets_at)
+        self.assertEqual(snapshot.claude_gpt_seven_day.used_percent, 10)
+        self.assertIsNotNone(snapshot.claude_gpt_seven_day.resets_at)
+
+        with self.assertRaises(AuthRequiredError):
+            parse_cli_usage({"status": "ERROR", "error": "Please login to continue"})
+        with self.assertRaises(UsageError):
+            parse_cli_usage({"status": "ERROR", "error": "Quota unavailable in API key mode"})
+
+    def test_query_usage_falls_back_to_agy_cli_and_recovers_to_local_rpc(self):
+        cli_payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.75,
+                                    "reset_time": "2026-12-25T08:07:41Z",
+                                },
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.60,
+                                    "reset_time": "2026-12-28T10:54:39Z",
+                                },
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+        completed = mock.Mock(returncode=0, stdout=json.dumps(cli_payload), stderr="")
+
+        with antigravity_client._CACHE_LOCK:
+            antigravity_client._ENDPOINT_CACHE.clear()
+        try:
+            # 1. No running Antigravity -> falls back to `agy usage --json`.
+            with (
+                mock.patch.object(antigravity_client, "_discover_language_server_processes", return_value=[]),
+                mock.patch.object(antigravity_client, "find_agy_cli_executable", return_value=r"C:\agy\agy.exe"),
+                mock.patch.object(antigravity_client.subprocess, "run", return_value=completed) as run_mock,
+            ):
+                fallback_snapshot = query_usage(timeout=10.0)
+
+            self.assertEqual(fallback_snapshot.five_hour.used_percent, 25)
+            self.assertEqual(fallback_snapshot.seven_day.used_percent, 40)
+            self.assertIsNone(fallback_snapshot.account_email)
+            self.assertEqual(run_mock.call_args.args[0], [r"C:\agy\agy.exe", "usage", "--json"])
+            with antigravity_client._CACHE_LOCK:
+                self.assertEqual(antigravity_client._ENDPOINT_CACHE, {})
+
+            # 2. When Antigravity starts later, local RPC is used again without calling CLI.
+            proc = _LanguageServerProcess(
+                pid=404,
+                name="language_server_windows_x64.exe",
+                command_line="",
+                csrf_token="tok-local",
+                server_ports=(53001,),
+                priority=1,
+            )
+
+            def fake_local_rpc(scheme, port, path, csrf_token, timeout):
+                if path.endswith("/RetrieveUserQuotaSummary"):
+                    return {
+                        "groups": [
+                            {
+                                "id": "gemini",
+                                "buckets": [
+                                    {"window": "5h", "remainingFraction": 0.8},
+                                    {"window": "weekly", "remainingFraction": 0.7},
+                                ],
+                            },
+                            {
+                                "id": "3p",
+                                "buckets": [
+                                    {"window": "5h", "remainingFraction": 0.9},
+                                    {"window": "weekly", "remainingFraction": 0.5},
+                                ],
+                            },
+                        ]
+                    }
+                return {
+                    "userStatus": {
+                        "email": "local@example.com",
+                        "userTier": {
+                            "name": "Google AI Pro",
+                            "availableCredits": [{"creditAmount": "120"}],
+                        },
+                    }
+                }
+
+            with (
+                mock.patch.object(antigravity_client, "_discover_language_server_processes", return_value=[proc]),
+                mock.patch.object(antigravity_client, "_candidate_ports_for_process", return_value=[53001]),
+                mock.patch.object(antigravity_client, "_call_language_server_rpc", side_effect=fake_local_rpc),
+                mock.patch.object(antigravity_client, "_query_usage_via_cli") as cli_mock,
+            ):
+                local_snapshot = query_usage(timeout=10.0)
+
+            cli_mock.assert_not_called()
+            self.assertEqual(local_snapshot.account_email, "local@example.com")
+            self.assertEqual(local_snapshot.credit_balance, 120)
+            self.assertEqual(local_snapshot.five_hour.used_percent, 20)
+
+            # 3. CLI auth failure propagates AuthRequiredError; missing CLI keeps original UsageError.
+            with antigravity_client._CACHE_LOCK:
+                antigravity_client._ENDPOINT_CACHE.clear()
+            auth_fail = mock.Mock(returncode=1, stdout="", stderr="Error: not authenticated, please sign in")
+            with (
+                mock.patch.object(antigravity_client, "_discover_language_server_processes", return_value=[]),
+                mock.patch.object(antigravity_client, "find_agy_cli_executable", return_value=r"C:\agy\agy.exe"),
+                mock.patch.object(antigravity_client.subprocess, "run", return_value=auth_fail),
+            ):
+                with self.assertRaises(AuthRequiredError):
+                    query_usage(timeout=10.0)
+
+            with (
+                mock.patch.object(antigravity_client, "_discover_language_server_processes", return_value=[]),
+                mock.patch.object(antigravity_client, "find_agy_cli_executable", return_value=None),
+            ):
+                with self.assertRaises(UsageError) as ctx:
+                    query_usage(timeout=10.0)
+                self.assertIn("실행 중인 Antigravity", str(ctx.exception))
+        finally:
+            with antigravity_client._CACHE_LOCK:
+                antigravity_client._ENDPOINT_CACHE.clear()
 
 
 class WidgetHelpersTests(unittest.TestCase):

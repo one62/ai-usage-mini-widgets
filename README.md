@@ -7,7 +7,7 @@ Codex(ChatGPT)와 Gemini(Antigravity) 사용량을 바탕화면에 작게 띄워
 [GitHub Releases](https://github.com/one62/ai-usage-mini-widgets/releases)의 **Assets**에서 필요한 Windows x64 실행 파일을 다운로드하세요. Python은 실행 파일에 포함되어 있습니다.
 
 - `CodexUsageWidget.exe` — 로그인된 Codex 데스크톱 앱 또는 CLI 필요
-- `GeminiUsageWidget.exe` — 로그인 후 실행 중인 Antigravity 필요
+- `GeminiUsageWidget.exe` — 로그인 후 실행 중인 Antigravity 또는 로그인된 `agy` CLI 필요
 - `AIUsageWidget.exe` — Codex와 Gemini를 한 창에서 전환하며 확인하는 통합 위젯 ([상세 안내](ai-usage-widget/README.md))
 
 자동 실행을 사용하려면 파일을 계속 둘 폴더로 옮긴 뒤, 그 폴더에서 위젯을 다시 실행하고 우클릭 메뉴에서 **Windows 시작 시 자동 실행**을 켜세요. PC 종료·재부팅 등으로 위젯이 닫힐 때는 자동 실행이 유지되지만, 우클릭 메뉴에서 **종료**를 눌러 직접 종료하면 **Windows 시작 시 자동 실행도 함께 해제**됩니다. 업데이트하거나 파일을 옮긴 뒤에는 새 실행 파일에서 위젯을 열고 자동 실행을 다시 켜세요. 위젯 설정(위치·투명도 등)은 그대로 유지됩니다.

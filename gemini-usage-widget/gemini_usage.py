@@ -13,6 +13,7 @@ from antigravity_client import (
     _call_language_server_rpc,
     _fetch_endpoint_payloads,
     _fetch_from_endpoint,
+    _query_usage_via_cli,
     query_usage,
 )
 from antigravity_discovery import (
@@ -26,6 +27,7 @@ from antigravity_discovery import (
     _get_all_listening_ports_win32,
     _get_listening_ports_netstat,
     _get_listening_ports_win32,
+    find_agy_cli_executable,
     find_antigravity_executables,
     parse_command_line_ports,
     parse_language_server_command_line,
@@ -37,6 +39,7 @@ from antigravity_parser import (
     UsageSnapshot,
     _has_weekly_limits,
     _parse_reset_time,
+    parse_cli_usage,
     parse_user_quota,
 )
 
@@ -67,7 +70,10 @@ __all__ = [
     "_get_listening_ports_win32",
     "_has_weekly_limits",
     "_parse_reset_time",
+    "_query_usage_via_cli",
+    "find_agy_cli_executable",
     "find_antigravity_executables",
+    "parse_cli_usage",
     "parse_command_line_ports",
     "parse_language_server_command_line",
     "parse_user_quota",

@@ -29,7 +29,7 @@ Antigravity(Google Gemini 등)의 모델별 사용량을 확인하는 한국어 
 
 ## 실행
 
-Windows 10/11, Tkinter를 포함한 Python 3.10 이상, 그리고 실행 중인 **Antigravity**가 필요합니다.
+Windows 10/11, Tkinter를 포함한 Python 3.10 이상, 그리고 실행 중인 **Antigravity** 또는 로그인된 **`agy` CLI**가 필요합니다.
 
 넥슨 풋볼고딕을 `../common/assets/fonts`에서 불러오므로 별도 폰트 설치는 필요하지 않으며, 프로젝트를 복사할 때 `common` 폴더와 `assets` 폴더도 함께 포함합니다.
 
@@ -47,7 +47,7 @@ python widget.py
 
 - 설정: `%LOCALAPPDATA%\GeminiUsageMini\settings.json` (투명도·마우스 진입 효과·위치·이동 잠금)
 
-사용량 조회는 실행 중인 Antigravity의 로컬 Language Server(`RetrieveUserQuotaSummary`, `GetUserStatus`)를 통해 안전하게 읽어오며, 별도 OAuth 토큰 추출이나 API 키 입력은 필요하지 않습니다.
+사용량 조회는 실행 중인 Antigravity의 로컬 Language Server(`RetrieveUserQuotaSummary`, `GetUserStatus`)를 우선 사용하며, Antigravity가 실행 중이 아니거나 로컬 조회에 실패한 경우 `agy usage --json`으로 자동 폴백합니다. 별도 OAuth 토큰 추출이나 API 키 입력은 필요하지 않습니다. (CLI 폴백 시에는 계정·요금제·AI 크레딧 없이 5시간·주간 한도만 표시됩니다.)
 
 ## 라이선스
 
