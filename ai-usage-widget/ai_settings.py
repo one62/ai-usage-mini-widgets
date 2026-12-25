@@ -21,16 +21,19 @@ from common.settings import (
 )
 
 
-PROVIDER_KEYS = ("codex", "gemini")
+PROVIDER_KEYS = ("codex", "gemini", "claude")
 ROTATE_INTERVALS = (0, 1, 3, 5, 10, 30)
 DEFAULT_PROVIDER = "codex"
 DEFAULT_ROTATE_INTERVAL = 10
+DEFAULT_HOVER_TRANSPARENCY = 80
 
 
 @dataclass
 class CombinedWidgetSettings(WidgetSettings):
     active_provider: str = DEFAULT_PROVIDER
+    enabled_providers: tuple[str, ...] = PROVIDER_KEYS
     rotate_interval_seconds: int = DEFAULT_ROTATE_INTERVAL
+    hover_transparency: int = DEFAULT_HOVER_TRANSPARENCY
 
     @property
     def auto_rotate(self) -> bool:
@@ -53,13 +56,26 @@ def validate_settings(data: object) -> CombinedWidgetSettings:
     if not isinstance(data, dict):
         return settings
 
+    enabled = data.get("enabled_providers")
+    if isinstance(enabled, (list, tuple)):
+        # At least one service must stay enabled, so an empty result keeps the default.
+        settings.enabled_providers = (
+            tuple(key for key in PROVIDER_KEYS if key in enabled) or PROVIDER_KEYS
+        )
+
     active_provider = data.get("active_provider")
-    if isinstance(active_provider, str) and active_provider in PROVIDER_KEYS:
+    if isinstance(active_provider, str) and active_provider in settings.enabled_providers:
         settings.active_provider = active_provider
+    elif settings.active_provider not in settings.enabled_providers:
+        settings.active_provider = settings.enabled_providers[0]
 
     rotate_interval = data.get("rotate_interval_seconds")
     if type(rotate_interval) is int and rotate_interval in ROTATE_INTERVALS:
         settings.rotate_interval_seconds = rotate_interval
+
+    hover_transparency = data.get("hover_transparency")
+    if type(hover_transparency) is int and 0 <= hover_transparency <= 100:
+        settings.hover_transparency = hover_transparency
 
     # Backward compatibility with legacy boolean auto_rotate=False.
     if data.get("auto_rotate") is False:

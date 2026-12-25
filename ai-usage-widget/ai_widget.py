@@ -1,4 +1,4 @@
-"""Combined single-window switching widget for Codex and Gemini usage."""
+"""Combined single-window switching widget for Codex, Gemini, and Claude usage."""
 
 from __future__ import annotations
 
@@ -20,13 +20,16 @@ _WIDGET_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _WIDGET_DIR.parent
 _CODEX_DIR = _REPO_ROOT / "codex-usage-widget"
 _GEMINI_DIR = _REPO_ROOT / "gemini-usage-widget"
-for _path in (str(_REPO_ROOT), str(_WIDGET_DIR), str(_CODEX_DIR), str(_GEMINI_DIR)):
+_CLAUDE_DIR = _REPO_ROOT / "claude-usage-widget"
+for _path in map(str, (_REPO_ROOT, _WIDGET_DIR, _CODEX_DIR, _GEMINI_DIR, _CLAUDE_DIR)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import claude_usage
 import codex_settings
 import codex_usage
 import gemini_usage
+from ai_details import DetailAction, DetailsWindow, ServiceDetails, UsageLine
 from ai_settings import (
     PROVIDER_KEYS,
     ROTATE_INTERVALS,
@@ -47,7 +50,9 @@ from common.widget_base import (
 
 RUN_VALUE = "AIUsageWidget"
 PROVIDER_ORDER = PROVIDER_KEYS
-PROVIDER_LABELS = {"codex": "Codex", "gemini": "Gemini"}
+PROVIDER_LABELS = {"codex": "Codex", "gemini": "Gemini", "claude": "Claude"}
+PROVIDER_USAGE = {"codex": codex_usage, "gemini": gemini_usage, "claude": claude_usage}
+CLAUDE_USAGE_PAGE_URL = "https://claude.ai/settings/usage"
 
 
 def _resolve_logo_path(filename: str, source_subdir: str) -> Path:
@@ -75,6 +80,7 @@ class _ProviderRuntime:
 class UsageWidget(BaseUsageWidget):
     APP_TITLE = "AI Usage"
     RUN_VALUE = RUN_VALUE
+    _force_claude_query = False
 
     def __init__(self) -> None:
         self._init_base(script_path=Path(__file__).resolve().with_name("widget.py"))
@@ -84,8 +90,10 @@ class UsageWidget(BaseUsageWidget):
             master=self.root,
             value=ROTATE_INTERVALS.index(self.rotate_interval_seconds),
         )
+        self.hover_transparency = tk.IntVar(
+            master=self.root, value=self.settings.hover_transparency
+        )
         self._rotate_after_id: str | None = None
-        self._suppress_leave_switch = False
         self.providers: dict[str, _ProviderRuntime] = {
             key: _ProviderRuntime(key=key) for key in PROVIDER_ORDER
         }
@@ -102,16 +110,8 @@ class UsageWidget(BaseUsageWidget):
         self._build()
         self._finalize_init()
 
-    @property
-    def menu(self) -> PopupMenu:
-        return self.menus[self.active_provider]
-
-    @property
-    def connection_status_index(self) -> int:
-        return self._menu_indices[self.active_provider]["connection_status"]
-
     @staticmethod
-    def _settings_tuple(settings) -> tuple[int, int | None, int | None, bool, bool, str, int]:
+    def _settings_tuple(settings) -> tuple:
         return (
             settings.transparency,
             settings.x,
@@ -119,7 +119,9 @@ class UsageWidget(BaseUsageWidget):
             settings.movement_locked,
             settings.hover_transparency_enabled,
             settings.active_provider,
+            settings.enabled_providers,
             settings.rotate_interval_seconds,
+            settings.hover_transparency,
         )
 
     def _load_widget_settings(self):
@@ -134,6 +136,7 @@ class UsageWidget(BaseUsageWidget):
             self.rotate_interval_seconds = ROTATE_INTERVALS[step]
         self.settings.active_provider = self.active_provider
         self.settings.rotate_interval_seconds = self.rotate_interval_seconds
+        self.settings.hover_transparency = self.hover_transparency.get()
         super()._save_preferences()
 
     def _sync_active_aliases(self) -> None:
@@ -149,6 +152,7 @@ class UsageWidget(BaseUsageWidget):
         logo_paths = {
             "codex": _resolve_logo_path("codex-logo.png", "codex-usage-widget"),
             "gemini": _resolve_logo_path("gemini-logo.png", "gemini-usage-widget"),
+            "claude": _resolve_logo_path("claude-logo.png", "claude-usage-widget"),
         }
         initial_logo = logo_paths[self.active_provider]
         self._build_header_shell(
@@ -172,77 +176,98 @@ class UsageWidget(BaseUsageWidget):
             self.header, bg=self.header.cget("bg"), fg=TEXT, font=self.five_title.cget("font")
         )
 
-        self.menus: dict[str, PopupMenu] = {}
-        self._menu_indices: dict[str, dict[str, int]] = {}
-        for key in PROVIDER_ORDER:
-            other_key = self._other_provider(key)
-            menu = PopupMenu(self.root, self._menu_closed, reserve_indicator_space=True)
-            indices: dict[str, int] = {}
+        self.menu = PopupMenu(self.root, self._menu_closed, reserve_indicator_space=True)
+        self.menu.add_command(label="지금 새로고침", command=self._refresh_now)
+        self._refresh_index = self.menu.index("end")
+        self.menu.add_command(label="세부 설정…", command=self._open_details)
+        self.menu.add_separator()
+        self.menu.add_scale(
+            label="자동 전환",
+            variable=self.rotate_step,
+            command=self._set_rotate_step,
+            from_=0,
+            to=len(ROTATE_INTERVALS) - 1,
+            resolution=1,
+            format_value=self._format_rotate_step,
+            max_value_text="30초",
+        )
+        self.menu.add_separator()
+        self._add_common_preference_menu_items(self.menu)
+        self.menu.add_separator()
+        self.menu.add_command(label="종료", command=self._exit_by_user)
 
-            menu.add_command(
-                label=f"전환: {PROVIDER_LABELS[other_key]} 보기",
-                command=lambda target=other_key: self.switch_provider(target, manual=True),
-            )
-            menu.add_command(label="지금 새로고침", command=self.refresh)
-            indices["refresh"] = menu.index("end")
-            menu.add_command(
-                label="연결 상태: 확인 전",
-                command=self._on_connection_status_click,
-                state="disabled",
-            )
-            indices["connection_status"] = menu.index("end")
-            menu.add_separator()
-
-            menu.add_info(label="계정: —")
-            indices["account"] = menu.index("end")
-            if key == "codex":
-                menu.add_info(label="요금제: —", right_text="크레딧: —")
-                indices["plan"] = menu.index("end")
-                menu.add_info(label="초기화권: —", right_text="")
-                indices["reset_count"] = menu.index("end")
-                menu.add_command(
-                    label="초기화권 사용", state="disabled", command=self._use_reset_credit
-                )
-                indices["reset_use"] = menu.index("end")
-            else:
-                menu.add_info(label="요금제: —", right_text="")
-                indices["plan"] = menu.index("end")
-                menu.add_info(label="Claude·GPT 5시간: —", right_text="")
-                indices["claude_5h"] = menu.index("end")
-                menu.add_info(label="Claude·GPT 주간: —", right_text="")
-                indices["claude_7d"] = menu.index("end")
-
-            menu.add_separator()
-            menu.add_scale(
-                label="자동 전환",
-                variable=self.rotate_step,
-                command=self._set_rotate_step,
-                from_=0,
-                to=len(ROTATE_INTERVALS) - 1,
-                resolution=1,
-                format_value=self._format_rotate_step,
-                max_value_text="30초",
-            )
-            indices["rotate_scale"] = menu.index("end")
-
-            menu.add_separator()
-            self._add_common_preference_menu_items(menu)
-            menu.add_separator()
-            if key == "codex":
-                menu.add_command(label="ChatGPT 데스크톱 열기", command=self._open_chatgpt)
-            else:
-                menu.add_command(label="Antigravity 열기", command=self._open_antigravity)
-            menu.add_command(label="종료", command=self._exit_by_user)
-
-            self.menus[key] = menu
-            self._menu_indices[key] = indices
+        self.details = DetailsWindow(
+            self.root,
+            {key: PROVIDER_LABELS[key] for key in PROVIDER_ORDER},
+            self._logos,
+            get_details=self._service_details,
+            on_toggle=self._set_provider_enabled,
+            on_status=self._on_provider_status_click,
+            hover_enabled=self.hover_transparency_enabled,
+            hover_transparency=self.hover_transparency,
+            on_hover_toggle=self._toggle_hover_transparency,
+            on_hover_transparency=self._set_hover_transparency,
+        )
 
         self._fit_content_width(min_width=0)
         self._render_active_provider()
 
-    @staticmethod
-    def _other_provider(key: str) -> str:
-        return "gemini" if key == "codex" else "codex"
+    def _next_provider(self) -> str:
+        """Return the next enabled service, or the current one when it is the only one."""
+        start = PROVIDER_ORDER.index(self.active_provider)
+        for offset in range(1, len(PROVIDER_ORDER) + 1):
+            key = PROVIDER_ORDER[(start + offset) % len(PROVIDER_ORDER)]
+            if key in self.settings.enabled_providers:
+                return key
+        return self.active_provider
+
+    def _hover_transparency_percent(self) -> int:
+        return self.hover_transparency.get()
+
+    def _hover_alpha(self, alpha: float) -> float:
+        # The user picks this value here, so apply it exactly, even if it is less transparent.
+        return 1.0 - self._hover_transparency_percent() / 100
+
+    def _set_hover_transparency(self, _value: int) -> None:
+        self._apply_transparency(self.transparency.get())
+        self._schedule_settings_save()
+
+    def _open_details(self) -> None:
+        self.details.show()
+
+    def _dialog_parent(self) -> tk.Misc:
+        return self.details.window if self.details.open else self.root
+
+    def _set_provider_enabled(self, key: str, enabled: bool) -> None:
+        current = self.settings.enabled_providers
+        if enabled == (key in current):
+            return
+        if not enabled and not self._can_disable_provider(key):
+            self.details.update(key)
+            return
+        self.settings.enabled_providers = tuple(
+            name for name in PROVIDER_ORDER if (enabled if name == key else name in current)
+        )
+        if enabled:
+            self._refresh_provider(key)
+        else:
+            rt = self.providers[key]
+            for timer in ("scheduled_after_id", "recovery_after_id", "watchdog_after_id"):
+                self._cancel_provider_timer(rt, timer)
+            # The new generation makes a late result from the running worker stale.
+            self.providers[key] = _ProviderRuntime(
+                key=key, fetch_generation=rt.fetch_generation + 1
+            )
+            if key == self.active_provider:
+                self.active_provider = self._next_provider()
+        self._render_active_provider()
+        self._update_refresh_menu_state()
+        self.details.update_all()
+        self._schedule_settings_save()
+        self._restart_rotate_timer()
+
+    def _can_disable_provider(self, key: str) -> bool:
+        return self.settings.enabled_providers != (key,) and not (key == "codex" and self.resetting)
 
     def _start_extra_timers(self) -> None:
         self._restart_rotate_timer()
@@ -256,21 +281,32 @@ class UsageWidget(BaseUsageWidget):
         return True
 
     def _query_provider_usage(self, key: str, timeout: float = 18.0):
-        if key == "codex":
-            return codex_usage.query_usage(timeout=timeout)
-        return gemini_usage.query_usage(timeout=timeout)
+        if key == "claude":
+            force, self._force_claude_query = self._force_claude_query, False
+            return claude_usage.query_usage(timeout=timeout, force=force)
+        return PROVIDER_USAGE[key].query_usage(timeout=timeout)
 
     @staticmethod
     def _is_provider_auth_error(key: str, exc: Exception) -> bool:
-        if key == "codex":
-            return isinstance(exc, codex_usage.AuthRequiredError)
-        return isinstance(exc, gemini_usage.AuthRequiredError)
+        return isinstance(exc, PROVIDER_USAGE[key].AuthRequiredError)
 
-    def _open_app(self) -> None:
-        if self.active_provider == "codex":
+    def _on_provider_status_click(self, key: str) -> None:
+        rt = self.providers[key]
+        if rt.auth_required and key == "codex":
             self._open_chatgpt()
-        else:
+        elif rt.auth_required and key == "gemini":
             self._open_antigravity()
+        elif rt.connection_failed or rt.last_error:
+            # Only Claude Code can renew the Claude login, so its message explains what to do.
+            messagebox.showinfo(
+                f"{self.APP_TITLE} - {PROVIDER_LABELS[key]}",
+                f"최근 연결 오류:\n\n{rt.last_error or '알 수 없는 연결 오류입니다.'}",
+                parent=self._dialog_parent(),
+            )
+            self._ensure_topmost()
+
+    def _open_claude_usage_page(self) -> None:
+        webbrowser.open(CLAUDE_USAGE_PAGE_URL)
 
     def _open_chatgpt(self) -> None:
         try:
@@ -293,8 +329,15 @@ class UsageWidget(BaseUsageWidget):
             webbrowser.open("https://gemini.google.com/")
 
     def refresh(self) -> None:
-        for key in PROVIDER_ORDER:
+        for key in self.settings.enabled_providers:
             self._refresh_provider(key)
+
+    def _refresh_now(self) -> None:
+        # Claude otherwise answers from its 15-minute cache.
+        self._force_claude_query = (
+            "claude" in self.settings.enabled_providers and not self.providers["claude"].refreshing
+        )
+        self.refresh()
 
     def _cancel_provider_timer(self, rt: _ProviderRuntime, attr_name: str) -> None:
         timer_id = getattr(rt, attr_name, None)
@@ -306,7 +349,7 @@ class UsageWidget(BaseUsageWidget):
                 pass
 
     def _refresh_provider(self, key: str) -> None:
-        if not self._can_start_provider_refresh(key):
+        if key not in self.settings.enabled_providers or not self._can_start_provider_refresh(key):
             return
         rt = self.providers[key]
         self._cancel_provider_timer(rt, "scheduled_after_id")
@@ -315,10 +358,7 @@ class UsageWidget(BaseUsageWidget):
         rt.refreshing = True
         rt.fetch_generation += 1
         generation = rt.fetch_generation
-        self._update_refresh_menu_state(key)
-        self._update_provider_connection_status(key)
-        if key == "codex":
-            self._update_reset_menu()
+        self._provider_changed(key)
         if key == self.active_provider:
             self._sync_active_aliases()
             if rt.snapshot is None:
@@ -354,7 +394,6 @@ class UsageWidget(BaseUsageWidget):
             return
         rt.fetch_generation += 1
         rt.refreshing = False
-        self._update_refresh_menu_state(key)
         self._handle_provider_error(key, "사용량 조회가 50초를 초과했습니다.")
 
     def _drain_results(self) -> None:
@@ -372,7 +411,6 @@ class UsageWidget(BaseUsageWidget):
                     continue
                 self._cancel_provider_timer(rt, "watchdog_after_id")
                 rt.refreshing = False
-                self._update_refresh_menu_state(key)
                 if kind == "ok" and payload is not None:
                     self._cancel_provider_timer(rt, "recovery_after_id")
                     self._cancel_provider_timer(rt, "scheduled_after_id")
@@ -381,8 +419,7 @@ class UsageWidget(BaseUsageWidget):
                     rt.auth_required = False
                     rt.failure_count = 0
                     rt.snapshot = payload
-                    self._update_provider_connection_status(key)
-                    self._update_provider_menu(key, payload)
+                    self._provider_changed(key)
                     self._render_active_provider()
                     rt.scheduled_after_id = self.root.after(
                         60_000, lambda k=key: self._scheduled_provider_refresh(k)
@@ -394,10 +431,9 @@ class UsageWidget(BaseUsageWidget):
                     message = str(payload) if payload else "알 수 없는 오류"
                     self._handle_provider_error(key, message, auth_required=auth_required)
         except Exception as exc:
-            for key, rt in self.providers.items():
-                if rt.refreshing:
-                    rt.refreshing = False
-                    self._update_refresh_menu_state(key)
+            for rt in self.providers.values():
+                rt.refreshing = False
+            self._update_refresh_menu_state()
             self._handle_provider_error(self.active_provider, str(exc) or "렌더링 오류")
         finally:
             if (
@@ -417,9 +453,7 @@ class UsageWidget(BaseUsageWidget):
         if auth_required:
             self._cancel_provider_timer(rt, "recovery_after_id")
         rt.failure_count += 1
-        self._update_provider_connection_status(key)
-        if key == "codex":
-            self._update_reset_menu()
+        self._provider_changed(key)
         if key == self.active_provider:
             self._sync_active_aliases()
             if rt.snapshot is None:
@@ -459,37 +493,33 @@ class UsageWidget(BaseUsageWidget):
             return
         self._refresh_provider(key)
 
-    def _update_refresh_menu_state(self, key: str) -> None:
-        rt = self.providers[key]
-        disabled = rt.refreshing or (key == "codex" and self.resetting)
-        self.menus[key].entryconfigure(
-            self._menu_indices[key]["refresh"],
-            state="disabled" if disabled else "normal",
+    def _provider_changed(self, key: str) -> None:
+        """Reflect one service's new state everywhere except the main metrics."""
+        self._update_refresh_menu_state()
+        self.details.update(key)
+
+    def _update_refresh_menu_state(self) -> None:
+        can_refresh = any(
+            self._can_start_provider_refresh(key) for key in self.settings.enabled_providers
         )
+        self.menu.entryconfigure(self._refresh_index, state="normal" if can_refresh else "disabled")
 
     def _update_connection_status(self) -> None:
-        self._update_provider_connection_status(self.active_provider)
+        # The base class calls this for its menu row; here the details window shows it.
+        self.details.update(self.active_provider)
 
-    def _update_provider_connection_status(self, key: str) -> None:
+    def _provider_status(self, key: str) -> tuple[str, str]:
+        """Return the status text and its kind, which decides the color and the error link."""
         rt = self.providers[key]
-        clickable = False
+        if key not in self.settings.enabled_providers:
+            return "꺼짐", "idle"
         if rt.refreshing:
-            status = "조회 중"
-        elif rt.auth_required:
-            status = "로그인 필요"
-            clickable = True
-        elif rt.connection_failed or rt.last_error:
-            status = "재연결 중"
-            clickable = True
-        elif rt.snapshot is not None:
-            status = "정상"
-        else:
-            status = "확인 전"
-        self.menus[key].entryconfigure(
-            self._menu_indices[key]["connection_status"],
-            label=f"연결 상태: {status}",
-            state="normal" if clickable else "disabled",
-        )
+            return "조회 중", "busy"
+        if rt.auth_required:
+            return "로그인 필요", "error"
+        if rt.connection_failed or rt.last_error:
+            return "재연결 중", "error"
+        return ("정상", "ok") if rt.snapshot is not None else ("확인 전", "idle")
 
     def _render_connection_issue(self) -> None:
         self._render_provider_connection_issue(self.active_provider)
@@ -527,22 +557,30 @@ class UsageWidget(BaseUsageWidget):
         if rt.connection_failed or rt.last_error:
             self._render_provider_connection_issue(key)
 
-    def _render_provider_metrics(self) -> None:
-        codex = self.providers["codex"].snapshot
-        gemini = self.providers["gemini"].snapshot
-        codex_five, codex_week = codex.metric_windows if codex is not None else (None, None)
-        gemini_five = gemini.five_hour if gemini is not None else None
-        gemini_week = gemini.seven_day if gemini is not None else None
-        codex_has_usage = codex_five is not None or codex_week is not None
-        show_codex_five = codex_has_usage and codex.has_five_hour_limit is not False
-        show_gemini_five = gemini_five is not None
+    def _provider_windows(self, key: str) -> tuple:
+        """Return the service's five-hour and weekly windows."""
+        snapshot = self.providers[key].snapshot
+        if snapshot is None:
+            return None, None
+        if key == "codex":
+            return snapshot.metric_windows
+        return snapshot.five_hour, snapshot.seven_day
 
-        if self.active_provider == "codex":
-            five, week = codex_five, codex_week
-            show_five, other_shows_five = show_codex_five, show_gemini_five
-        else:
-            five, week = gemini_five, gemini_week
-            show_five, other_shows_five = show_gemini_five, show_codex_five
+    def _shows_five_hour(self, key: str) -> bool:
+        five, week = self._provider_windows(key)
+        if key == "codex":
+            has_usage = five is not None or week is not None
+            return has_usage and self.providers[key].snapshot.has_five_hour_limit is not False
+        return five is not None
+
+    def _render_provider_metrics(self) -> None:
+        five, week = self._provider_windows(self.active_provider)
+        show_five = self._shows_five_hour(self.active_provider)
+        other_shows_five = any(
+            self._shows_five_hour(key)
+            for key in self.settings.enabled_providers
+            if key != self.active_provider
+        )
 
         self._set_metric_layout(
             five_hour=show_five,
@@ -568,114 +606,106 @@ class UsageWidget(BaseUsageWidget):
             weekly=True,
         )
 
-    def _update_provider_menu(self, key: str, snapshot) -> None:
-        menu = self.menus[key]
-        idx = self._menu_indices[key]
-        if key == "codex":
-            menu.entryconfigure(idx["account"], label=f"계정: {snapshot.account or '—'}")
-            plan_text = snapshot.plan if snapshot.plan.lower() != "unknown" else "—"
-            if snapshot.unlimited_credits:
-                credit_text = "무제한"
-            elif snapshot.credit_balance is not None and snapshot.credit_balance.is_finite():
-                try:
-                    credit_text = f"{snapshot.credit_balance.quantize(Decimal('0.01'))}"
-                except InvalidOperation:
-                    credit_text = str(snapshot.credit_balance)
-            else:
-                credit_text = "—"
-            menu.entryconfigure(
-                idx["plan"],
-                label=f"요금제: {plan_text}",
-                right_text=f"크레딧: {credit_text}",
-            )
-            self._update_reset_menu()
-        else:
-            account_text = snapshot.account_email or "—"
-            menu.entryconfigure(idx["account"], label=f"계정: {account_text}")
-            credit_text = (
-                f"크레딧 {snapshot.credit_balance}" if snapshot.credit_balance is not None else ""
-            )
-            menu.entryconfigure(
-                idx["plan"],
-                label=f"요금제: {snapshot.plan}",
-                right_text=credit_text,
-            )
-            c5 = snapshot.claude_gpt_five_hour
-            if c5 is not None:
-                menu.entryconfigure(
-                    idx["claude_5h"],
-                    label=f"Claude·GPT 5시간: {c5.used_percent}%",
-                    right_text=reset_short(c5.resets_at) if c5.resets_at is not None else "",
-                )
-            else:
-                menu.entryconfigure(
-                    idx["claude_5h"],
-                    label="Claude·GPT 5시간: —",
-                    right_text="",
-                )
-            c7 = snapshot.claude_gpt_seven_day
-            if c7 is not None:
-                menu.entryconfigure(
-                    idx["claude_7d"],
-                    label=f"Claude·GPT 주간: {c7.used_percent}%",
-                    right_text=reset_short(c7.resets_at, weekly=True)
-                    if c7.resets_at is not None
-                    else "",
-                )
-            else:
-                menu.entryconfigure(
-                    idx["claude_7d"],
-                    label="Claude·GPT 주간: —",
-                    right_text="",
-                )
+    def _service_details(self, key: str) -> ServiceDetails:
+        status, status_kind = self._provider_status(key)
+        enabled = key in self.settings.enabled_providers
+        info, extra_usage, actions = {
+            "codex": self._codex_details,
+            "gemini": self._gemini_details,
+            "claude": self._claude_details,
+        }[key]()
+        five, week = self._provider_windows(key)
+        return ServiceDetails(
+            enabled=enabled,
+            can_toggle=not enabled or self._can_disable_provider(key),
+            status=status,
+            status_kind=status_kind,
+            info=info,
+            usage=(
+                self._usage_line("5시간", five),
+                self._usage_line("주간", week, weekly=True),
+                *extra_usage,
+            ),
+            actions=actions,
+        )
 
-    def _update_gemini_claude_reset_labels(self) -> None:
+    @staticmethod
+    def _usage_line(label: str, window, *, weekly: bool = False) -> UsageLine:
+        if window is None:
+            return UsageLine(label, None)
+        reset = reset_short(window.resets_at, weekly=weekly) if window.resets_at is not None else ""
+        return UsageLine(label, window.used_percent, reset)
+
+    def _codex_details(self) -> tuple[tuple, tuple, tuple]:
+        snapshot = self.providers["codex"].snapshot
+        account = plan = credit = "—"
+        reset_credit = "조회 불가"
+        if snapshot is not None:
+            account = snapshot.account or "—"
+            if snapshot.plan.lower() != "unknown":
+                plan = snapshot.plan[:1].upper() + snapshot.plan[1:]
+            credit = self._codex_credit_text(snapshot)
+            count = snapshot.reset_credit_count
+            if count is not None:
+                reset_credit = f"{count}개"
+                if count:
+                    reset_credit += f" · {self._reset_expiry_label(snapshot)}"
+        info = (
+            ("계정", account),
+            ("요금제", plan),
+            ("크레딧", credit),
+            ("초기화권", reset_credit),
+        )
+        actions = (self._reset_action(), DetailAction("ChatGPT 열기", self._open_chatgpt))
+        return info, (), actions
+
+    @staticmethod
+    def _codex_credit_text(snapshot) -> str:
+        if snapshot.unlimited_credits:
+            return "무제한"
+        if snapshot.credit_balance is None or not snapshot.credit_balance.is_finite():
+            return "—"
+        try:
+            return f"{snapshot.credit_balance.quantize(Decimal('0.01'))}"
+        except InvalidOperation:
+            return str(snapshot.credit_balance)
+
+    def _gemini_details(self) -> tuple[tuple, tuple, tuple]:
         snapshot = self.providers["gemini"].snapshot
-        if snapshot is None:
-            return
-        menu = self.menus["gemini"]
-        idx = self._menu_indices["gemini"]
-        c5 = snapshot.claude_gpt_five_hour
-        if c5 is not None:
-            menu.entryconfigure(
-                idx["claude_5h"],
-                right_text=reset_short(c5.resets_at) if c5.resets_at is not None else "",
-            )
-        c7 = snapshot.claude_gpt_seven_day
-        if c7 is not None:
-            menu.entryconfigure(
-                idx["claude_7d"],
-                right_text=reset_short(c7.resets_at, weekly=True)
-                if c7.resets_at is not None
-                else "",
-            )
+        account = plan = credit = "—"
+        shared_five = shared_week = None
+        if snapshot is not None:
+            account, plan = snapshot.account_email or "—", snapshot.plan
+            if snapshot.credit_balance is not None:
+                credit = f"{snapshot.credit_balance}"
+            shared_five = snapshot.claude_gpt_five_hour
+            shared_week = snapshot.claude_gpt_seven_day
+        info = (("계정", account), ("요금제", plan), ("크레딧", credit))
+        shared_usage = (
+            self._usage_line("Claude·GPT 5시간", shared_five),
+            self._usage_line("Claude·GPT 주간", shared_week, weekly=True),
+        )
+        return info, shared_usage, (DetailAction("Antigravity 열기", self._open_antigravity),)
+
+    def _claude_details(self) -> tuple[tuple, tuple, tuple]:
+        snapshot = self.providers["claude"].snapshot
+        plan = fetched = "—"
+        if snapshot is not None:
+            plan = snapshot.plan
+            fetched = f"{datetime.fromtimestamp(snapshot.fetched_at):%H:%M}"
+        info = (("요금제", plan), ("마지막 조회", fetched))
+        return info, (), (DetailAction("사용량 페이지 열기", self._open_claude_usage_page),)
 
     def _update_time_labels(self) -> None:
-        rt = self.providers[self.active_provider]
-        if rt.snapshot is not None:
-            if self.active_provider == "codex":
-                five_hour, weekly = rt.snapshot.metric_windows
-                self.reset_compact.configure(
-                    text=reset_short(five_hour.resets_at if five_hour else None),
-                    fg=MUTED,
-                )
-                self.week_reset.configure(
-                    text=reset_short(weekly.resets_at if weekly else None, weekly=True),
-                    fg=MUTED,
-                )
-            else:
-                five = rt.snapshot.five_hour
-                week = rt.snapshot.seven_day
-                self.reset_compact.configure(
-                    text=reset_short(five.resets_at) if five else "—",
-                    fg=MUTED,
-                )
-                self.week_reset.configure(
-                    text=reset_short(week.resets_at if week else None, weekly=True),
-                    fg=MUTED,
-                )
-        if self.active_provider == "gemini" and getattr(self.menus["gemini"], "open", False):
-            self._update_gemini_claude_reset_labels()
+        if self.providers[self.active_provider].snapshot is not None:
+            five, week = self._provider_windows(self.active_provider)
+            self.reset_compact.configure(
+                text=reset_short(five.resets_at if five else None), fg=MUTED
+            )
+            self.week_reset.configure(
+                text=reset_short(week.resets_at if week else None, weekly=True), fg=MUTED
+            )
+        self.details.update_all()
 
     def _update_clock(self) -> None:
         if getattr(self, "_closing", False):
@@ -686,8 +716,10 @@ class UsageWidget(BaseUsageWidget):
         self.root.after(60_000, self._update_clock)
 
     def _on_menu_opening(self) -> None:
-        if self.active_provider == "gemini":
-            self._update_gemini_claude_reset_labels()
+        self.menu.entryconfigure(
+            self._hover_menu_index,
+            label=f"마우스를 올리면 투명도 {self._hover_transparency_percent()}%",
+        )
 
     def _show_menu(self, x: int, y: int) -> None:
         self._cancel_timer("_rotate_after_id")
@@ -711,33 +743,25 @@ class UsageWidget(BaseUsageWidget):
 
     def _on_hover_changed(self, hovered: bool) -> None:
         if hovered:
-            self._suppress_leave_switch = False
             self._cancel_timer("_rotate_after_id")
             return
-        if getattr(self, "_suppress_leave_switch", False):
-            self._suppress_leave_switch = False
-        elif self._can_hover_leave_switch():
-            self.switch_provider(manual=False)
+        if self._can_hover_leave_switch():
+            self.switch_provider()
         self._restart_rotate_timer()
 
-    def switch_provider(self, target: str | None = None, *, manual: bool = False) -> None:
-        next_key = target if target in PROVIDER_ORDER else self._other_provider(self.active_provider)
-        for menu in self.menus.values():
-            if getattr(menu, "open", False):
-                menu.close()
-        if next_key != self.active_provider:
-            self.active_provider = next_key
+    def switch_provider(self) -> None:
+        self._show_provider(self._next_provider())
+
+    def _show_provider(self, key: str) -> None:
+        if key != self.active_provider:
+            self.active_provider = key
             self._render_active_provider()
-        if manual:
-            if getattr(self, "_hovered", False):
-                self._suppress_leave_switch = True
-            self._schedule_settings_save()
-            self._restart_rotate_timer()
 
     def _can_auto_rotate(self) -> bool:
         return (
             not getattr(self, "_closing", False)
             and self.rotate_interval_seconds > 0
+            and len(self.settings.enabled_providers) > 1
             and not getattr(self, "_menu_open", False)
             and not getattr(self, "resetting", False)
             and not getattr(self, "_hovered", False)
@@ -757,7 +781,7 @@ class UsageWidget(BaseUsageWidget):
             return
         if not self._can_auto_rotate():
             return
-        self.switch_provider(manual=False)
+        self.switch_provider()
         self._restart_rotate_timer()
 
     @staticmethod
@@ -773,18 +797,9 @@ class UsageWidget(BaseUsageWidget):
         self._schedule_settings_save()
 
     # Codex reset-credit management
-    def _update_reset_menu(self) -> None:
+    def _reset_action(self) -> DetailAction:
         rt = self.providers["codex"]
         snapshot = rt.snapshot
-        menu = self.menus["codex"]
-        idx = self._menu_indices["codex"]
-        count = snapshot.reset_credit_count if snapshot else None
-        expiry = self._reset_expiry_label(snapshot) if count else ""
-        menu.entryconfigure(
-            idx["reset_count"],
-            label=f"초기화권 {count}개 사용 가능" if count is not None else "초기화권: 조회 불가",
-            right_text=expiry,
-        )
         retry = self.pending_reset is not None
         can_start = (
             not rt.connection_failed
@@ -793,7 +808,8 @@ class UsageWidget(BaseUsageWidget):
             and snapshot.executable is not None
         )
         enabled = (
-            not self.resetting
+            "codex" in self.settings.enabled_providers
+            and not self.resetting
             and not rt.refreshing
             and not self.reset_state_unreadable
             and (retry or can_start)
@@ -803,13 +819,15 @@ class UsageWidget(BaseUsageWidget):
             label = self.reset_status.cget("text")
         elif self.reset_state_unreadable:
             label = "초기화권 사용 불가 (요청 기록 확인 필요)"
-        elif count and not retry and not can_start and not rt.connection_failed:
+        elif (
+            snapshot is not None
+            and snapshot.reset_credit_count
+            and not retry
+            and not can_start
+            and not rt.connection_failed
+        ):
             label = "초기화권 사용 불가 (대상 확인 필요)"
-        menu.entryconfigure(
-            idx["reset_use"],
-            label=label,
-            state="normal" if enabled else "disabled",
-        )
+        return DetailAction(label, self._use_reset_credit, enabled)
 
     @staticmethod
     def _reset_expiry_label(snapshot) -> str:
@@ -852,14 +870,15 @@ class UsageWidget(BaseUsageWidget):
             if snapshot.reset_credit_details_limited:
                 prompt += "\n확인할 수 있는 초기화권 중에서 선택했습니다."
         title = "사용 결과 확인" if retry else "사용량 초기화"
-        if not messagebox.askyesno(title, prompt, parent=self.root):
+        if not messagebox.askyesno(title, prompt, parent=self._dialog_parent()):
             self._ensure_topmost()
             return
         self._ensure_topmost()
-        if self._closing:
+        if self._closing or "codex" not in self.settings.enabled_providers:
             return
+        rt = self.providers["codex"]  # Turning Codex off and on replaces it.
         if self.resetting or rt.refreshing:
-            messagebox.showinfo("사용량 초기화", "조회가 끝난 뒤 다시 선택해 주세요.", parent=self.root)
+            messagebox.showinfo("사용량 초기화", "조회가 끝난 뒤 다시 선택해 주세요.", parent=self._dialog_parent())
             self._ensure_topmost()
             return
         if not retry and (
@@ -873,7 +892,7 @@ class UsageWidget(BaseUsageWidget):
                 messagebox.showwarning(
                     "사용량 초기화",
                     "요청을 저장하지 못해 초기화를 시작할 수 없습니다. 잠시 후 다시 시도하세요.",
-                    parent=self.root,
+                    parent=self._dialog_parent(),
                 )
                 self._ensure_topmost()
                 return
@@ -886,8 +905,7 @@ class UsageWidget(BaseUsageWidget):
         if self.active_provider == "codex":
             self.reset_status.place(x=0, y=0, relwidth=1, relheight=1)
             self.reset_status.lift()
-        self._update_refresh_menu_state("codex")
-        self._update_reset_menu()
+        self._provider_changed("codex")
         threading.Thread(target=self._reset_worker, args=(request,), daemon=True).start()
         self._ensure_drain_reset_results()
 
@@ -919,7 +937,7 @@ class UsageWidget(BaseUsageWidget):
         self._sync_hover_state()
         self.resetting = False
         self.reset_status.place_forget()
-        self._update_refresh_menu_state("codex")
+        self._update_refresh_menu_state()
         self._restart_rotate_timer()
         if kind == "ok":
             try:
@@ -938,11 +956,11 @@ class UsageWidget(BaseUsageWidget):
             messagebox.showinfo(
                 "사용량 초기화",
                 messages.get(str(payload), "초기화권 사용 요청을 처리했습니다."),
-                parent=self.root,
+                parent=self._dialog_parent(),
             )
             self._ensure_topmost()
         else:
-            self._update_reset_menu()
+            self._provider_changed("codex")
             if isinstance(payload, codex_usage.ResetAccountUnverifiedError):
                 self._offer_archive_pending_reset(str(payload))
             else:
@@ -953,8 +971,8 @@ class UsageWidget(BaseUsageWidget):
                     reason = str(payload) or reason
                 messagebox.showwarning(
                     "사용 결과 확인",
-                    f"{reason}\n\n메뉴에서 ‘사용 결과 확인’을 선택하세요.",
-                    parent=self.root,
+                    f"{reason}\n\n‘세부 설정’에서 ‘사용 결과 확인’을 선택하세요.",
+                    parent=self._dialog_parent(),
                 )
             self._ensure_topmost()
 
@@ -964,7 +982,7 @@ class UsageWidget(BaseUsageWidget):
             "초기화권 요청 기록 보관",
             f"{detail}\n\n원래 Codex 계정에서 처리 결과를 직접 확인한 경우, "
             "이전 기록을 보관하고 새 요청을 허용하시겠습니까?",
-            parent=self.root,
+            parent=self._dialog_parent(),
         ):
             return
         if self._closing or self.resetting or self.pending_reset != request:
@@ -972,10 +990,10 @@ class UsageWidget(BaseUsageWidget):
         try:
             codex_settings.archive_pending_reset(request)
         except (OSError, ValueError, RecursionError):
-            messagebox.showwarning("사용량 초기화", "요청 기록을 보관하지 못했습니다.", parent=self.root)
+            messagebox.showwarning("사용량 초기화", "요청 기록을 보관하지 못했습니다.", parent=self._dialog_parent())
         else:
             self.pending_reset = None
-            self._update_reset_menu()
+            self._provider_changed("codex")
             self._refresh_provider("codex")
 
     def _close(self) -> None:

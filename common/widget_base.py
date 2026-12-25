@@ -545,10 +545,11 @@ class BaseUsageWidget:
             resolution=10,
         )
         menu.add_checkbutton(
-            label="마우스를 올리면 투명도 80%",
+            label=f"마우스를 올리면 투명도 {self._hover_transparency_percent()}%",
             variable=self.hover_transparency_enabled,
             command=self._toggle_hover_transparency,
         )
+        self._hover_menu_index = menu.index("end")
         menu.add_checkbutton(
             label="이동 잠금",
             variable=self.movement_locked,
@@ -990,8 +991,15 @@ class BaseUsageWidget:
     def _apply_transparency(self, value: int) -> None:
         alpha = 1.0 - max(0, min(100, value)) / 100
         if self._hovered and self.hover_transparency_enabled.get():
-            alpha = min(alpha, 0.2)
+            alpha = self._hover_alpha(alpha)
         self._set_window_alpha(alpha)
+
+    def _hover_transparency_percent(self) -> int:
+        return 80
+
+    def _hover_alpha(self, alpha: float) -> float:
+        """Never make an already more transparent widget easier to see."""
+        return min(alpha, 1.0 - self._hover_transparency_percent() / 100)
 
     def _set_window_alpha(self, alpha: float) -> None:
         hwnd = getattr(self, "_input_hwnd", None)

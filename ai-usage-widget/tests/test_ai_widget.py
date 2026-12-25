@@ -13,12 +13,14 @@ _WIDGET_DIR = Path(__file__).resolve().parents[1]
 _REPO_ROOT = _WIDGET_DIR.parent
 _CODEX_DIR = _REPO_ROOT / "codex-usage-widget"
 _GEMINI_DIR = _REPO_ROOT / "gemini-usage-widget"
-for _path in (str(_REPO_ROOT), str(_WIDGET_DIR), str(_CODEX_DIR), str(_GEMINI_DIR)):
+_CLAUDE_DIR = _REPO_ROOT / "claude-usage-widget"
+for _path in map(str, (_REPO_ROOT, _WIDGET_DIR, _CODEX_DIR, _GEMINI_DIR, _CLAUDE_DIR)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
 import ai_settings
 import ai_widget
+import claude_usage
 import codex_settings
 import codex_usage
 import gemini_usage
@@ -75,6 +77,15 @@ def _make_gemini_snapshot(*, five_pct=40, week_pct=80):
     )
 
 
+def _make_claude_snapshot(*, five_pct=7, week_pct=2):
+    return claude_usage.UsageSnapshot(
+        plan="Pro",
+        five_hour=claude_usage.LimitWindow(five_pct, 1_700_001_000),
+        seven_day=claude_usage.LimitWindow(week_pct, 1_700_600_000),
+        fetched_at=1_700_000_000,
+    )
+
+
 def _build_headless_widget(active_provider="codex") -> UsageWidget:
     widget = UsageWidget.__new__(UsageWidget)
     widget.root = tk.Tk()
@@ -90,6 +101,7 @@ def _build_headless_widget(active_provider="codex") -> UsageWidget:
     widget._input_hwnd = None
     widget.transparency = tk.IntVar(master=widget.root, value=30)
     widget.movement_locked = tk.BooleanVar(master=widget.root, value=False)
+    widget.hover_transparency = tk.IntVar(master=widget.root, value=80)
     widget.hover_transparency_enabled = tk.BooleanVar(master=widget.root, value=True)
     widget.always_on_top = tk.BooleanVar(master=widget.root, value=True)
     widget.autostart = tk.BooleanVar(master=widget.root, value=False)
@@ -97,7 +109,7 @@ def _build_headless_widget(active_provider="codex") -> UsageWidget:
     widget.rotate_interval_seconds = 10
     widget.rotate_step = tk.IntVar(master=widget.root, value=ai_settings.ROTATE_INTERVALS.index(10))
     widget._rotate_after_id = None
-    widget.providers = {key: _ProviderRuntime(key=key) for key in ("codex", "gemini")}
+    widget.providers = {key: _ProviderRuntime(key=key) for key in ai_settings.PROVIDER_KEYS}
     widget.provider_results = queue.Queue()
     widget.resetting = False
     widget.reset_state_unreadable = False
@@ -127,6 +139,12 @@ class CombinedSettingsTests(unittest.TestCase):
         self.assertEqual(validated.active_provider, DEFAULT_PROVIDER)
         self.assertEqual(validated.rotate_interval_seconds, DEFAULT_ROTATE_INTERVAL)
 
+        for value, expected in ((0, 0), (100, 100), (101, 80), (True, 80), ("50", 80)):
+            with self.subTest(hover_transparency=value):
+                self.assertEqual(
+                    validate_settings({"hover_transparency": value}).hover_transparency, expected
+                )
+
         rejected_interval = validate_settings({"rotate_interval_seconds": 12})
         self.assertEqual(rejected_interval.rotate_interval_seconds, DEFAULT_ROTATE_INTERVAL)
 
@@ -145,10 +163,26 @@ class CombinedSettingsTests(unittest.TestCase):
                 movement_locked=True,
                 hover_transparency_enabled=False,
                 active_provider="gemini",
+                enabled_providers=("gemini", "claude"),
                 rotate_interval_seconds=3,
+                hover_transparency=40,
             )
             save_settings_to_path(expected, path)
             self.assertEqual(load_settings_from_path(path), expected)
+
+    def test_enabled_providers_are_validated_and_keep_the_active_one_enabled(self):
+        self.assertEqual(validate_settings({}).enabled_providers, ai_settings.PROVIDER_KEYS)
+        for empty in ([], ["unknown"], "gemini", None):
+            with self.subTest(empty=empty):
+                self.assertEqual(
+                    validate_settings({"enabled_providers": empty}).enabled_providers,
+                    ai_settings.PROVIDER_KEYS,
+                )
+        settings = validate_settings(
+            {"enabled_providers": ["claude", "gemini", 1], "active_provider": "codex"}
+        )
+        self.assertEqual(settings.enabled_providers, ("gemini", "claude"))
+        self.assertEqual(settings.active_provider, "gemini")
 
 
 class ProviderIsolationAndRotationTests(unittest.TestCase):
@@ -174,7 +208,6 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget.drag_origin = None
         widget._drag_threshold = (4, 4)
         widget._mouse_events = queue.SimpleQueue()
-        widget._suppress_leave_switch = False
         widget.resetting = False
         widget.reset_state_unreadable = False
         widget.pending_reset = None
@@ -195,29 +228,14 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget.rotate_step.get.return_value = ai_settings.ROTATE_INTERVALS.index(10)
         widget._rotate_after_id = None
         widget._drain_results_after_id = None
-        widget.providers = {key: _ProviderRuntime(key=key) for key in ("codex", "gemini")}
+        widget.providers = {key: _ProviderRuntime(key=key) for key in ai_settings.PROVIDER_KEYS}
         widget.provider_results = queue.Queue()
-        widget.menus = {"codex": mock.Mock(open=False), "gemini": mock.Mock(open=False)}
-        widget._menu_indices = {
-            "codex": {
-                "refresh": 1,
-                "connection_status": 2,
-                "account": 4,
-                "plan": 5,
-                "reset_count": 6,
-                "reset_use": 7,
-                "rotate_interval": 10,
-            },
-            "gemini": {
-                "refresh": 1,
-                "connection_status": 2,
-                "account": 4,
-                "plan": 5,
-                "claude_5h": 6,
-                "claude_7d": 7,
-                "rotate_interval": 10,
-            },
-        }
+        widget.menu = mock.Mock(open=False)
+        widget._refresh_index = 4
+        widget._hover_menu_index = 5
+        widget.hover_transparency = mock.Mock()
+        widget.hover_transparency.get.return_value = 80
+        widget.details = mock.Mock(open=False)
         widget.five_section = mock.Mock()
         widget.five_section.winfo_manager.return_value = "pack"
         widget.five_title = mock.Mock()
@@ -229,7 +247,7 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget.week_reset = mock.Mock()
         widget.week_meter = mock.Mock()
         widget.logo_label = mock.Mock()
-        widget._logos = {"codex": "codex-img", "gemini": "gemini-img"}
+        widget._logos = {"codex": "codex-img", "gemini": "gemini-img", "claude": "claude-img"}
         widget.reset_status = mock.Mock()
         widget._set_metric_layout = mock.Mock()
         widget._ensure_topmost = mock.Mock()
@@ -258,7 +276,7 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget.five_label.configure.assert_called_with(text="25%", fg=usage_color(25))
 
         # Switching to Gemini shows offline without losing Codex snapshot.
-        widget.switch_provider("gemini", manual=True)
+        widget._show_provider("gemini")
         widget.reset_compact.configure.assert_called_with(text="offline", fg=MUTED)
         self.assertIs(widget.providers["codex"].snapshot, codex_snap)
 
@@ -277,7 +295,7 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         self.assertTrue(widget.providers["codex"].refreshing)
         self.assertFalse(widget.providers["codex"].connection_failed)
 
-    def test_manual_switch_auto_rotate_pause_resume_and_interval_cycle(self):
+    def test_auto_rotate_pause_resume_and_interval_cycle(self):
         widget = self._make_mock_widget("codex")
         widget.root.after.return_value = "rot-1"
 
@@ -296,10 +314,11 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         self.assertFalse(widget._can_auto_rotate())
         widget.resetting = False
 
-        # Manual switch resets rotate timer and schedules settings save.
-        widget.switch_provider(manual=True)
+        # Services rotate in order and wrap around.
+        widget._auto_rotate_tick()
+        self.assertEqual(widget.active_provider, "claude")
+        widget._auto_rotate_tick()
         self.assertEqual(widget.active_provider, "codex")
-        self.assertIsNotNone(widget._settings_after_id)
 
         # Slider steps map to 0(끄기), 1초, 3초, 5초, 10초, 30초.
         expected_labels = ["끄기", "1초", "3초", "5초", "10초", "30초"]
@@ -312,6 +331,73 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
             else:
                 self.assertTrue(widget._can_auto_rotate())
                 widget.root.after.assert_any_call(seconds * 1000, widget._auto_rotate_tick)
+
+    def test_disabled_provider_is_skipped_and_its_work_is_dropped(self):
+        widget = self._make_mock_widget("gemini")
+        gemini = widget.providers["gemini"]
+        gemini.refreshing, gemini.fetch_generation = True, 3
+        gemini.scheduled_after_id = "gemini-timer"
+
+        widget._set_provider_enabled("gemini", False)
+
+        self.assertEqual(widget.settings.enabled_providers, ("codex", "claude"))
+        self.assertEqual(widget.active_provider, "claude")
+        widget.root.after_cancel.assert_any_call("gemini-timer")
+        self.assertIsNotNone(widget._settings_after_id)
+        widget.provider_results.put(("gemini", 3, "ok", _make_gemini_snapshot()))
+        widget._drain_results()
+        self.assertIsNone(widget.providers["gemini"].snapshot)
+
+        widget.switch_provider()
+        self.assertEqual(widget.active_provider, "codex")
+        widget.switch_provider()
+        self.assertEqual(widget.active_provider, "claude")
+        with mock.patch.object(ai_widget.threading, "Thread") as thread:
+            widget.refresh()
+            self.assertEqual(
+                [call.kwargs["args"][0] for call in thread.call_args_list], ["codex", "claude"]
+            )
+            thread.reset_mock()
+            widget._set_provider_enabled("gemini", True)
+            self.assertEqual(thread.call_args.kwargs["args"][0], "gemini")
+        self.assertEqual(widget.settings.enabled_providers, ai_settings.PROVIDER_KEYS)
+
+    def test_last_provider_and_codex_during_reset_cannot_be_disabled(self):
+        widget = self._make_mock_widget("codex")
+        widget.resetting = True
+        widget._set_provider_enabled("codex", False)
+        self.assertIn("codex", widget.settings.enabled_providers)
+
+        widget.resetting = False
+        widget._set_provider_enabled("gemini", False)
+        widget._set_provider_enabled("claude", False)
+        widget._set_provider_enabled("codex", False)
+        self.assertEqual(widget.settings.enabled_providers, ("codex",))
+        self.assertFalse(widget._can_auto_rotate())
+        self.assertFalse(widget._service_details("codex").can_toggle)
+        self.assertTrue(widget._service_details("claude").can_toggle)
+
+    def test_only_manual_refresh_bypasses_the_claude_cache(self):
+        widget = self._make_mock_widget("codex")
+        with (
+            mock.patch.object(ai_widget.threading, "Thread"),
+            mock.patch.object(claude_usage, "query_usage") as query,
+        ):
+            widget._refresh_now()
+            widget._query_provider_usage("claude")
+            widget._query_provider_usage("claude")
+        self.assertEqual([call.kwargs["force"] for call in query.call_args_list], [True, False])
+
+    def test_claude_login_error_shows_guidance_without_opening_an_app(self):
+        widget = self._make_mock_widget("codex")
+        widget.providers["claude"].refreshing = True
+        widget.provider_results.put(("claude", 0, "error", claude_usage.AuthRequiredError("만료")))
+        widget._drain_results()
+        self.assertEqual(widget._provider_status("claude"), ("로그인 필요", "error"))
+        self.assertFalse(widget.providers["codex"].connection_failed)
+        with mock.patch.object(ai_widget.messagebox, "showinfo") as showinfo:
+            widget._on_provider_status_click("claude")
+        self.assertIn("만료", showinfo.call_args.args[1])
 
     def test_hover_pauses_auto_rotate_and_leave_immediately_switches(self):
         widget = self._make_mock_widget("codex")
@@ -344,7 +430,7 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget._on_hover_changed(True)
         widget._hovered = False
         widget._on_hover_changed(False)
-        self.assertEqual(widget.active_provider, "codex")
+        self.assertEqual(widget.active_provider, "claude")
         widget.root.after.assert_not_called()
 
     def test_hover_leave_does_not_switch_on_exempt_states(self):
@@ -370,16 +456,6 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget._hovered = False
         widget._on_hover_changed(False)
         self.assertEqual(widget.active_provider, "codex")
-
-        # Manual switch while hovered suppresses immediate flip-back on leave
-        widget = self._make_mock_widget("codex")
-        widget._hovered = True
-        widget._on_hover_changed(True)
-        widget.switch_provider("gemini", manual=True)
-        self.assertEqual(widget.active_provider, "gemini")
-        widget._hovered = False
-        widget._on_hover_changed(False)
-        self.assertEqual(widget.active_provider, "gemini")
 
     def test_hover_sync_prevents_stale_poll_race_conditions(self):
         # 1. Menu closed before hover poll sees pointer outside (even at 0s)
@@ -543,7 +619,7 @@ class CombinedWidgetUITests(unittest.TestCase):
             self.assertEqual(widget.week_title.cget("fg"), usage_color(30))
             self.assertEqual(widget.week_label.cget("fg"), usage_color(30))
 
-            widget.switch_provider("gemini", manual=True)
+            widget._show_provider("gemini")
             self.assertTrue(bool(widget.five_section.winfo_manager()))
             self.assertFalse(bool(widget.five_hour_gap.winfo_manager()))
             self.assertEqual(widget._content_width, full_width)
@@ -559,9 +635,9 @@ class CombinedWidgetUITests(unittest.TestCase):
             self.assertEqual(widget.header.pack_slaves(), [widget.logo_label, widget.week_section])
             weekly_width = widget._content_width
             self.assertLess(weekly_width, full_width)
-            widget.switch_provider("codex", manual=True)
+            widget._show_provider("codex")
             self.assertEqual(widget._content_width, weekly_width)
-            widget.switch_provider("gemini", manual=True)
+            widget._show_provider("gemini")
 
             # None values fall back to TEXT.
             widget.providers["gemini"].snapshot = gemini_usage.UsageSnapshot(
@@ -624,22 +700,27 @@ class CombinedWidgetUITests(unittest.TestCase):
         finally:
             widget.root.destroy()
 
-    def test_shared_transparency_scale_syncs_across_both_menus_and_labels_fit(self):
+    def test_shared_menu_shows_current_values_and_labels_fit(self):
         enable_dpi_awareness()
         load_bundled_fonts()
         widget = _build_headless_widget("codex")
         try:
             widget.transparency.set(70)
             widget.rotate_step.set(2)  # 3초
-            widget.menus["gemini"].show(100, 100)
+            widget.hover_transparency.set(50)
+            widget._on_menu_opening()
+            labels = [entry.get("label", "") for entry in widget.menu.entries]
+            self.assertIn("마우스를 올리면 투명도 50%", labels)
+            self.assertFalse([label for label in labels if label.startswith("전환")])
+            widget.menu.show(100, 100)
             scale_entries = [
-                entry for entry in widget.menus["gemini"].entries if entry["kind"] == "scale"
+                entry for entry in widget.menu.entries if entry["kind"] == "scale"
             ]
             self.assertEqual(len(scale_entries), 2)
             self.assertEqual(scale_entries[0]["value_widget"].cget("text"), "3초")
             self.assertEqual(scale_entries[1]["value_widget"].cget("text"), "70%")
             self.assertEqual(scale_entries[1]["resolution"], 10)
-            widget.menus["gemini"].close()
+            widget.menu.close()
 
             for title, label in (
                 (widget.five_title, widget.five_label),
@@ -661,6 +742,73 @@ class CombinedWidgetUITests(unittest.TestCase):
                     label.winfo_reqwidth(),
                     int(label.master.cget("width")),
                 )
+        finally:
+            widget.root.destroy()
+
+    def test_details_window_shows_each_service_and_toggles_it(self):
+        enable_dpi_awareness()
+        load_bundled_fonts()
+        widget = _build_headless_widget("codex")
+        try:
+            widget.providers["codex"].snapshot = _make_codex_snapshot()
+            widget.providers["gemini"].snapshot = _make_gemini_snapshot()
+            widget.providers["claude"].snapshot = _make_claude_snapshot()
+            widget._open_details()
+            widget.root.update_idletasks()
+            cards = widget.details.cards
+
+            def info(key):
+                return {label.cget("text"): value.cget("text") for label, value in cards[key].info}
+
+            def usage(key):
+                return {row.label.cget("text"): row.percent.cget("text") for row in cards[key].usage}
+
+            self.assertEqual(info("codex")["계정"], "codex@example.com")
+            self.assertEqual(info("codex")["크레딧"], "42.50")
+            self.assertEqual(info("codex")["요금제"], "Plus")
+            self.assertEqual(usage("codex"), {"5시간": "25%", "주간": "60%"})
+            self.assertEqual(usage("gemini")["Claude·GPT 주간"], "50%")
+            self.assertEqual(info("claude")["요금제"], "Pro")
+            self.assertEqual(usage("claude"), {"5시간": "7%", "주간": "2%"})
+            self.assertEqual(cards["claude"].status.cget("text"), "정상")
+
+            cards["claude"].switch.toggle()
+            self.assertEqual(widget.settings.enabled_providers, ("codex", "gemini"))
+            self.assertEqual(cards["claude"].status.cget("text"), "꺼짐")
+            self.assertFalse(cards["claude"].body.winfo_manager())
+            cards["gemini"].switch.toggle()
+            self.assertFalse(cards["codex"].switch.enabled)
+            cards["codex"].switch.toggle()
+            self.assertEqual(widget.settings.enabled_providers, ("codex",))
+
+            widget.details.close()
+            self.assertIs(widget._dialog_parent(), widget.root)
+        finally:
+            widget.root.destroy()
+
+    def test_hover_transparency_is_applied_exactly_and_saved(self):
+        widget = _build_headless_widget("codex")
+        try:
+            widget.transparency.set(30)
+            widget._hovered = True
+            with mock.patch.object(widget, "_set_window_alpha") as set_alpha:
+                for hover, alpha in ((80, 0.2), (10, 0.9), (0, 1.0)):
+                    widget.hover_transparency.set(hover)
+                    widget._set_hover_transparency(hover)
+                    self.assertAlmostEqual(set_alpha.call_args.args[0], alpha)
+                widget.details.display.slider.set_value(47)
+                self.assertEqual(widget.hover_transparency.get(), 50)
+                self.assertEqual(widget.details.display.value.cget("text"), "50%")
+                self.assertAlmostEqual(set_alpha.call_args.args[0], 0.5)
+                widget.details.display.slider.set_value(130)
+                self.assertEqual(widget.hover_transparency.get(), 100)
+                widget.details.display.switch.toggle()
+                self.assertFalse(widget.hover_transparency_enabled.get())
+                self.assertAlmostEqual(set_alpha.call_args.args[0], 0.7)
+            widget.hover_transparency.set(20)
+            with mock.patch.object(widget, "_save_widget_settings") as save:
+                widget._save_preferences()
+            self.assertEqual(save.call_args.args[0].hover_transparency, 20)
         finally:
             widget.root.destroy()
 
