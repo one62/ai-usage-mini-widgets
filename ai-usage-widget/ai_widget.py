@@ -30,12 +30,7 @@ import codex_settings
 import codex_usage
 import gemini_usage
 from ai_details import DetailAction, DetailsWindow, ServiceDetails, UsageLine
-from ai_settings import (
-    PROVIDER_KEYS,
-    ROTATE_INTERVALS,
-    load_settings,
-    save_settings,
-)
+from ai_settings import PROVIDER_KEYS, load_settings, save_settings
 from common.widget_base import (
     MUTED,
     TEXT,
@@ -86,10 +81,6 @@ class UsageWidget(BaseUsageWidget):
         self._init_base(script_path=Path(__file__).resolve().with_name("widget.py"))
         self.active_provider: str = self.settings.active_provider
         self.rotate_interval_seconds: int = self.settings.rotate_interval_seconds
-        self.rotate_step = tk.IntVar(
-            master=self.root,
-            value=ROTATE_INTERVALS.index(self.rotate_interval_seconds),
-        )
         self.hover_transparency = tk.IntVar(
             master=self.root, value=self.settings.hover_transparency
         )
@@ -131,9 +122,6 @@ class UsageWidget(BaseUsageWidget):
         save_settings(settings)
 
     def _save_preferences(self) -> None:
-        if getattr(self, "rotate_step", None) is not None:
-            step = max(0, min(len(ROTATE_INTERVALS) - 1, self.rotate_step.get()))
-            self.rotate_interval_seconds = ROTATE_INTERVALS[step]
         self.settings.active_provider = self.active_provider
         self.settings.rotate_interval_seconds = self.rotate_interval_seconds
         self.settings.hover_transparency = self.hover_transparency.get()
@@ -181,17 +169,6 @@ class UsageWidget(BaseUsageWidget):
         self._refresh_index = self.menu.index("end")
         self.menu.add_command(label="세부 설정…", command=self._open_details)
         self.menu.add_separator()
-        self.menu.add_scale(
-            label="자동 전환",
-            variable=self.rotate_step,
-            command=self._set_rotate_step,
-            from_=0,
-            to=len(ROTATE_INTERVALS) - 1,
-            resolution=1,
-            format_value=self._format_rotate_step,
-            max_value_text="30초",
-        )
-        self.menu.add_separator()
         self._add_common_preference_menu_items(self.menu)
         self.menu.add_separator()
         self.menu.add_command(label="종료", command=self._exit_by_user)
@@ -203,6 +180,8 @@ class UsageWidget(BaseUsageWidget):
             get_details=self._service_details,
             on_toggle=self._set_provider_enabled,
             on_status=self._on_provider_status_click,
+            rotate_interval=self.rotate_interval_seconds,
+            on_rotate_interval=self._set_rotate_interval,
             hover_enabled=self.hover_transparency_enabled,
             hover_transparency=self.hover_transparency,
             on_hover_toggle=self._toggle_hover_transparency,
@@ -784,15 +763,8 @@ class UsageWidget(BaseUsageWidget):
         self.switch_provider()
         self._restart_rotate_timer()
 
-    @staticmethod
-    def _format_rotate_step(step: int) -> str:
-        clamped = max(0, min(len(ROTATE_INTERVALS) - 1, step))
-        seconds = ROTATE_INTERVALS[clamped]
-        return "끄기" if seconds == 0 else f"{seconds}초"
-
-    def _set_rotate_step(self, step: int) -> None:
-        clamped = max(0, min(len(ROTATE_INTERVALS) - 1, step))
-        self.rotate_interval_seconds = ROTATE_INTERVALS[clamped]
+    def _set_rotate_interval(self, seconds: int) -> None:
+        self.rotate_interval_seconds = seconds
         self._restart_rotate_timer()
         self._schedule_settings_save()
 

@@ -107,7 +107,6 @@ def _build_headless_widget(active_provider="codex") -> UsageWidget:
     widget.autostart = tk.BooleanVar(master=widget.root, value=False)
     widget.active_provider = active_provider
     widget.rotate_interval_seconds = 10
-    widget.rotate_step = tk.IntVar(master=widget.root, value=ai_settings.ROTATE_INTERVALS.index(10))
     widget._rotate_after_id = None
     widget.providers = {key: _ProviderRuntime(key=key) for key in ai_settings.PROVIDER_KEYS}
     widget.provider_results = queue.Queue()
@@ -145,8 +144,19 @@ class CombinedSettingsTests(unittest.TestCase):
                     validate_settings({"hover_transparency": value}).hover_transparency, expected
                 )
 
-        rejected_interval = validate_settings({"rotate_interval_seconds": 12})
-        self.assertEqual(rejected_interval.rotate_interval_seconds, DEFAULT_ROTATE_INTERVAL)
+        for value, expected in (
+            (0, 0),
+            (12, 12),
+            (3600, 3600),
+            (3601, DEFAULT_ROTATE_INTERVAL),
+            (-1, DEFAULT_ROTATE_INTERVAL),
+            (2.5, DEFAULT_ROTATE_INTERVAL),
+        ):
+            with self.subTest(rotate_interval_seconds=value):
+                self.assertEqual(
+                    validate_settings({"rotate_interval_seconds": value}).rotate_interval_seconds,
+                    expected,
+                )
 
         legacy_off = validate_settings({"auto_rotate": False, "rotate_interval_seconds": 10})
         self.assertEqual(legacy_off.rotate_interval_seconds, 0)
@@ -224,8 +234,6 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget._apply_transparency = mock.Mock()
         widget.active_provider = active
         widget.rotate_interval_seconds = 10
-        widget.rotate_step = mock.Mock()
-        widget.rotate_step.get.return_value = ai_settings.ROTATE_INTERVALS.index(10)
         widget._rotate_after_id = None
         widget._drain_results_after_id = None
         widget.providers = {key: _ProviderRuntime(key=key) for key in ai_settings.PROVIDER_KEYS}
@@ -320,11 +328,9 @@ class ProviderIsolationAndRotationTests(unittest.TestCase):
         widget._auto_rotate_tick()
         self.assertEqual(widget.active_provider, "codex")
 
-        # Slider steps map to 0(끄기), 1초, 3초, 5초, 10초, 30초.
-        expected_labels = ["끄기", "1초", "3초", "5초", "10초", "30초"]
-        for step, (seconds, label) in enumerate(zip(ai_settings.ROTATE_INTERVALS, expected_labels)):
-            self.assertEqual(widget._format_rotate_step(step), label)
-            widget._set_rotate_step(step)
+        # Any whole number of seconds works, and 0 turns rotation off.
+        for seconds in (0, 1, 7, 45, 3600):
+            widget._set_rotate_interval(seconds)
             self.assertEqual(widget.rotate_interval_seconds, seconds)
             if seconds == 0:
                 self.assertFalse(widget._can_auto_rotate())
@@ -706,7 +712,6 @@ class CombinedWidgetUITests(unittest.TestCase):
         widget = _build_headless_widget("codex")
         try:
             widget.transparency.set(70)
-            widget.rotate_step.set(2)  # 3초
             widget.hover_transparency.set(50)
             widget._on_menu_opening()
             labels = [entry.get("label", "") for entry in widget.menu.entries]
@@ -716,10 +721,9 @@ class CombinedWidgetUITests(unittest.TestCase):
             scale_entries = [
                 entry for entry in widget.menu.entries if entry["kind"] == "scale"
             ]
-            self.assertEqual(len(scale_entries), 2)
-            self.assertEqual(scale_entries[0]["value_widget"].cget("text"), "3초")
-            self.assertEqual(scale_entries[1]["value_widget"].cget("text"), "70%")
-            self.assertEqual(scale_entries[1]["resolution"], 10)
+            self.assertEqual(len(scale_entries), 1)
+            self.assertEqual(scale_entries[0]["value_widget"].cget("text"), "70%")
+            self.assertEqual(scale_entries[0]["resolution"], 10)
             widget.menu.close()
 
             for title, label in (
@@ -809,6 +813,49 @@ class CombinedWidgetUITests(unittest.TestCase):
             with mock.patch.object(widget, "_save_widget_settings") as save:
                 widget._save_preferences()
             self.assertEqual(save.call_args.args[0].hover_transparency, 20)
+        finally:
+            widget.root.destroy()
+
+    def test_rotate_interval_is_set_by_slider_or_typed_number(self):
+        widget = _build_headless_widget("codex")
+        try:
+            display = widget.details.display
+            entry, slider = display.interval, display.interval_slider
+            self.assertEqual(entry.get(), "10")
+
+            slider.set_value(17.4)
+            self.assertEqual((entry.get(), widget.rotate_interval_seconds), ("17", 17))
+            slider.set_value(500)
+            self.assertEqual(widget.rotate_interval_seconds, 60)
+
+            def type_number(text):
+                entry.delete(0, "end")
+                entry.insert(0, text)
+
+            # Typing applies only once it is finished, and may go past the slider's end.
+            type_number("300")
+            self.assertEqual(widget.rotate_interval_seconds, 60)
+            entry.commit()
+            self.assertEqual(widget.rotate_interval_seconds, 300)
+            slider._increase(None)
+            self.assertEqual(widget.rotate_interval_seconds, 300)
+
+            type_number("9999")
+            entry.commit()
+            self.assertEqual((entry.get(), widget.rotate_interval_seconds), ("3600", 3600))
+            type_number("")
+            entry.commit()
+            self.assertEqual((entry.get(), widget.rotate_interval_seconds), ("3600", 3600))
+            for rejected in ("-5", "1.5", "십", "12345"):
+                type_number(rejected)
+                self.assertNotEqual(entry.get(), rejected)
+
+            # Closing the window keeps a number that was still being typed.
+            type_number("25")
+            widget.details.close()
+            with mock.patch.object(widget, "_save_widget_settings") as save:
+                widget._save_preferences()
+            self.assertEqual(save.call_args.args[0].rotate_interval_seconds, 25)
         finally:
             widget.root.destroy()
 

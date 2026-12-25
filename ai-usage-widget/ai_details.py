@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from tkinter import font as tkfont
 from typing import Callable
 
+from ai_settings import MAX_ROTATE_INTERVAL
 from common.widget_base import (
     BOLD_FONT_FAMILY,
     FONT_FAMILY,
@@ -33,6 +34,7 @@ _LABEL = "#9F9CA9"
 _DISABLED = "#77747F"
 _ACCENT = "#A5E9C1"
 _BUSY = "#A3E1F7"
+_ROTATE_SLIDER_MAX = 60  # Longer intervals are typed in, so one second stays easy to pick.
 
 STATUS_COLORS = {"ok": _ACCENT, "busy": _BUSY, "error": YELLOW, "idle": _DISABLED}
 
@@ -171,12 +173,17 @@ class _Switch(tk.Label):
 
 
 class _Slider(tk.Canvas):
-    """Percent slider in steps of ten that matches the switches and usage bars."""
-
-    _STEP = 10
+    """Slider from zero that matches the switches and usage bars."""
 
     def __init__(
-        self, parent: tk.Misc, theme: _Theme, variable: tk.IntVar, command: Callable[[int], None]
+        self,
+        parent: tk.Misc,
+        theme: _Theme,
+        variable: tk.IntVar,
+        command: Callable[[int], None],
+        *,
+        maximum: int,
+        step: int,
     ) -> None:
         super().__init__(
             parent,
@@ -191,45 +198,116 @@ class _Slider(tk.Canvas):
             highlightcolor=MUTED,
         )
         self._theme, self._variable, self._command = theme, variable, command
+        self._maximum, self._step = maximum, step
         self.bind("<Button-1>", self._point)
         self.bind("<B1-Motion>", self._point)
-        self.bind("<Left>", lambda _event: self.set_value(variable.get() - self._STEP))
-        self.bind("<Right>", lambda _event: self.set_value(variable.get() + self._STEP))
+        self.bind("<Left>", lambda _event: self.set_value(variable.get() - step))
+        self.bind("<Right>", self._increase)
         self.bind("<Configure>", lambda _event: self._draw())
         trace = variable.trace_add("write", lambda *_args: self._draw())
         self.bind("<Destroy>", lambda _event: variable.trace_remove("write", trace))
 
     def set_value(self, value: float) -> None:
-        number = max(0, min(100, round(value / self._STEP) * self._STEP))
+        number = max(0, min(self._maximum, round(value / self._step) * self._step))
         if number != self._variable.get():
             self._variable.set(number)
             self._command(number)
 
+    def _increase(self, _event: tk.Event) -> None:
+        # A typed value may be past the slider's end; do not pull it back.
+        if self._variable.get() < self._maximum:
+            self.set_value(self._variable.get() + self._step)
+
     def _track(self) -> tuple[float, float]:
-        """Return where the knob's center is at 0% and at 100%."""
+        """Return where the knob's center is at zero and at the maximum."""
         margin = self._theme.knob.width() / 2 + 1
         return margin, max(margin + 1, self.winfo_width() - margin)
 
     def _point(self, event: tk.Event) -> None:
         self.focus_set()
         left, right = self._track()
-        self.set_value((event.x - left) / (right - left) * 100)
+        self.set_value((event.x - left) / (right - left) * self._maximum)
 
     def _draw(self) -> None:
         self.delete("all")
         left, right = self._track()
-        x = left + (right - left) * self._variable.get() / 100
+        x = left + (right - left) * min(1, self._variable.get() / self._maximum)
         middle = self.winfo_height() / 2
         top = round(middle - self._theme.bar_height / 2)
         bottom = top + self._theme.bar_height
         self.create_rectangle(left, top, right, bottom, fill=_TRACK, outline="")
         self.create_rectangle(left, top, x, bottom, fill=_ACCENT, outline="")
-        self.create_image(x, middle, image=self._theme.knob)
+        # Whole pixels, because Tk's rounding would otherwise cut off the knob's last row.
+        size = self._theme.knob.height()
+        self.create_image(
+            round(x - size / 2), round(middle - size / 2), image=self._theme.knob, anchor="nw"
+        )
+
+
+class _NumberEntry(tk.Entry):
+    """Digits-only field that applies its number on Enter or when it loses focus."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        theme: _Theme,
+        variable: tk.IntVar,
+        command: Callable[[int], None],
+        *,
+        maximum: int,
+    ) -> None:
+        super().__init__(
+            parent,
+            width=len(str(maximum)) + 1,
+            justify="right",
+            bg=_BUTTON,
+            fg=TEXT,
+            insertbackground=TEXT,
+            selectbackground=_ACCENT,
+            selectforeground=_BACKGROUND,
+            relief="flat",
+            bd=2,
+            highlightthickness=1,
+            highlightbackground=_BUTTON,
+            highlightcolor=_ACCENT,
+            font=theme.bold_font,
+        )
+        self._variable, self._command, self._maximum = variable, command, maximum
+        self._show()
+        allowed = self.register(
+            lambda text: not text
+            or (text.isascii() and text.isdigit() and len(text) <= len(str(maximum)))
+        )
+        self.configure(validate="key", validatecommand=(allowed, "%P"))
+        self.bind("<FocusIn>", lambda _event: self.selection_range(0, "end"))
+        self.bind("<FocusOut>", lambda _event: self.commit())
+        self.bind("<Return>", lambda _event: self.commit())
+        trace = variable.trace_add("write", lambda *_args: self._show())
+        self.bind("<Destroy>", lambda _event: variable.trace_remove("write", trace))
+
+    def commit(self) -> None:
+        """Apply the typed number; an empty field goes back to the current one."""
+        text = self.get()
+        number = min(self._maximum, int(text)) if text else self._variable.get()
+        changed = number != self._variable.get()
+        self._variable.set(number)  # Also rewrites the text, such as 007 or 9999.
+        if changed:
+            self._command(number)
+
+    def _show(self) -> None:
+        self.delete(0, "end")
+        self.insert(0, str(self._variable.get()))
 
 
 def _card(parent: tk.Misc) -> tk.Frame:
     """Return the padded inside of a bordered card; the caller places its parent."""
-    card = tk.Frame(parent, bg=_CARD, highlightbackground=_CARD_BORDER, highlightthickness=1)
+    card = tk.Frame(
+        parent,
+        bg=_CARD,
+        highlightthickness=1,
+        highlightbackground=_CARD_BORDER,
+        highlightcolor=_CARD_BORDER,  # Otherwise it lights up while a control inside has focus.
+    )
     inner = tk.Frame(card, bg=_CARD)
     inner.pack(fill="both", expand=True, padx=14, pady=12)
     return inner
@@ -245,6 +323,8 @@ class DetailsWindow:
         get_details: Callable[[str], ServiceDetails],
         on_toggle: Callable[[str, bool], None],
         on_status: Callable[[str], None],
+        rotate_interval: int,
+        on_rotate_interval: Callable[[int], None],
         hover_enabled: tk.BooleanVar,
         hover_transparency: tk.IntVar,
         on_hover_toggle: Callable[[], None],
@@ -289,11 +369,14 @@ class DetailsWindow:
         self.display = _DisplayCard(
             inner,
             self.theme,
+            rotate_interval,
+            on_rotate_interval,
             hover_enabled,
             hover_transparency,
             on_hover_toggle,
             on_hover_transparency,
         )
+        self.window.bind("<Button-1>", self._leave_entry)
 
     def update(self, key: str) -> None:
         if self.open:
@@ -313,8 +396,15 @@ class DetailsWindow:
         self.window.focus_force()
 
     def close(self) -> None:
+        self.display.interval.commit()
         self.open = False
         self.window.withdraw()
+
+    def _leave_entry(self, event: tk.Event) -> None:
+        """Let a click anywhere else finish typing, as other Windows apps do."""
+        entry = self.display.interval
+        if event.widget is not entry and self.window.focus_get() is entry:
+            self.window.focus_set()
 
     def _place_near_widget(self) -> None:
         self.window.update_idletasks()
@@ -554,11 +644,33 @@ class _DisplayCard:
         self,
         inner: tk.Frame,
         theme: _Theme,
+        rotate_interval: int,
+        on_rotate_interval: Callable[[int], None],
         hover_enabled: tk.BooleanVar,
         hover_transparency: tk.IntVar,
         on_hover_toggle: Callable[[], None],
         on_hover_transparency: Callable[[int], None],
     ) -> None:
+        header = tk.Frame(inner, bg=_CARD)
+        header.pack(fill="x", pady=(0, 6))
+        tk.Label(header, text="자동 전환", bg=_CARD, fg=TEXT, bd=0, font=theme.title_font).pack(
+            side="left"
+        )
+        tk.Label(header, text="초", bg=_CARD, fg=MUTED, bd=0, font=theme.font).pack(side="right")
+        seconds = tk.IntVar(master=inner, value=rotate_interval)
+        self.interval = _NumberEntry(
+            header, theme, seconds, on_rotate_interval, maximum=MAX_ROTATE_INTERVAL
+        )
+        self.interval.pack(side="right", padx=(0, 6))
+        self.interval_slider = _Slider(
+            inner, theme, seconds, on_rotate_interval, maximum=_ROTATE_SLIDER_MAX, step=1
+        )
+        self.interval_slider.pack(fill="x")
+        self._hint(
+            inner, theme, f"0초면 꺼져요. 숫자로는 {MAX_ROTATE_INTERVAL}초까지 넣을 수 있어요."
+        )
+        tk.Frame(inner, bg=_CARD_BORDER, height=1).pack(fill="x", pady=10)
+
         header = tk.Frame(inner, bg=_CARD)
         header.pack(fill="x")
         tk.Label(
@@ -578,15 +690,14 @@ class _DisplayCard:
             on_hover_transparency(number)
 
         self.value.configure(text=f"{hover_transparency.get()}%")
-        self.slider = _Slider(inner, theme, hover_transparency, changed)
+        self.slider = _Slider(
+            inner, theme, hover_transparency, changed, maximum=100, step=10
+        )
         self.slider.pack(fill="x")
+        self._hint(inner, theme, "평소 투명도는 우클릭 메뉴에서 바꿀 수 있어요.")
+
+    @staticmethod
+    def _hint(parent: tk.Frame, theme: _Theme, text: str) -> None:
         tk.Label(
-            inner,
-            text="0%는 불투명, 100%는 완전히 투명해요.\n평소 투명도는 우클릭 메뉴에서 바꿀 수 있어요.",
-            justify="left",
-            anchor="w",
-            bg=_CARD,
-            fg=_LABEL,
-            bd=0,
-            font=theme.font,
-        ).pack(fill="x", pady=(8, 0))
+            parent, text=text, anchor="w", bg=_CARD, fg=_LABEL, bd=0, font=theme.font
+        ).pack(fill="x", pady=(6, 0))

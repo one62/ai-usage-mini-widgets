@@ -22,7 +22,7 @@ from common.settings import (
 
 
 PROVIDER_KEYS = ("codex", "gemini", "claude")
-ROTATE_INTERVALS = (0, 1, 3, 5, 10, 30)
+MAX_ROTATE_INTERVAL = 3600
 DEFAULT_PROVIDER = "codex"
 DEFAULT_ROTATE_INTERVAL = 10
 DEFAULT_HOVER_TRANSPARENCY = 80
@@ -70,7 +70,7 @@ def validate_settings(data: object) -> CombinedWidgetSettings:
         settings.active_provider = settings.enabled_providers[0]
 
     rotate_interval = data.get("rotate_interval_seconds")
-    if type(rotate_interval) is int and rotate_interval in ROTATE_INTERVALS:
+    if type(rotate_interval) is int and 0 <= rotate_interval <= MAX_ROTATE_INTERVAL:
         settings.rotate_interval_seconds = rotate_interval
 
     hover_transparency = data.get("hover_transparency")
